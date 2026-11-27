@@ -15,8 +15,15 @@ import (
 	"github.com/coder/websocket"
 )
 
+// 失败桩的窗口与追平时限取 500 毫秒量级：窗口只须保证客户端读到事件，失败与否由桩的数据决定。
+// 10 毫秒级窗口在 CPU 负载下会在拨号完成前结束，误报「压测期间没有事件」。
+const (
+	stubWindow = 500 * time.Millisecond
+	stubCatch  = 500 * time.Millisecond
+)
+
 func TestSmokeStubNormal(t *testing.T) {
-	stderr := runStub(t, "normal", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "normal", func(base string, stderr io.Writer) int {
 		return verifySmokeWithin(base, "stub", stderr, 3*time.Second)
 	})
 	if !strings.Contains(stderr, "smoke 通过") || !strings.Contains(stderr, "对照=trade") {
@@ -25,7 +32,7 @@ func TestSmokeStubNormal(t *testing.T) {
 }
 
 func TestSmokeStubTickOnly(t *testing.T) {
-	stderr := runStub(t, "tick-only", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "tick-only", func(base string, stderr io.Writer) int {
 		code := verifySmokeWithin(base, "stub", stderr, 350*time.Millisecond)
 		if code == 0 {
 			t.Fatal("只动时钟时应失败")
@@ -38,7 +45,7 @@ func TestSmokeStubTickOnly(t *testing.T) {
 }
 
 func TestSmokeStubSkipReplay(t *testing.T) {
-	stderr := runStub(t, "skip-replay", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "skip-replay", func(base string, stderr io.Writer) int {
 		code := verifySmokeWithin(base, "stub", stderr, 3*time.Second)
 		if code == 0 {
 			t.Fatal("补发跳号时应失败")
@@ -51,7 +58,7 @@ func TestSmokeStubSkipReplay(t *testing.T) {
 }
 
 func TestSmokeStubSkipReconnect(t *testing.T) {
-	stderr := runStub(t, "skip-reconnect", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "skip-reconnect", func(base string, stderr io.Writer) int {
 		code := verifySmokeWithin(base, "stub", stderr, 3*time.Second)
 		if code == 0 {
 			t.Fatal("重连跳号时应失败")
@@ -64,7 +71,7 @@ func TestSmokeStubSkipReconnect(t *testing.T) {
 }
 
 func TestScaleStubNormal(t *testing.T) {
-	stderr := runStub(t, "scale", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "scale", func(base string, stderr io.Writer) int {
 		return verifyScaleRun(base, "stub", stderr, scaleOptions{window: 700 * time.Millisecond, clients: 2, catch: 300 * time.Millisecond})
 	})
 	for _, part := range []string{"视角=容器", "nproc=", "mem_total=", "cgroup_memory=", "水位差=", "表 market_events 字节=", "请求样本=", "写入p95上限="} {
@@ -75,7 +82,7 @@ func TestScaleStubNormal(t *testing.T) {
 }
 
 func TestScaleStubSkipsFirst(t *testing.T) {
-	stderr := runStub(t, "scale-skip", func(base string, stderr io.Writer) int {
+	_, stderr := runStub(t, "scale-skip", func(base string, stderr io.Writer) int {
 		code := verifyScaleRun(base, "stub", stderr, scaleOptions{window: 2 * time.Second, clients: 2, catch: 200 * time.Millisecond})
 		if code == 0 {
 			t.Fatal("压测首条跳号时应失败")
@@ -106,19 +113,27 @@ func TestHistWindow(t *testing.T) {
 	}
 }
 
-func runStub(t *testing.T, mode string, run func(string, io.Writer) int) string {
+// startStub 起一个指定模式的桩，用例结束时关闭；返回桩本身，供用例回看桩内计数。
+func startStub(t *testing.T, mode string) (*feedStub, string) {
 	t.Helper()
 	stub := &feedStub{mode: mode}
 	srv := httptest.NewServer(stub)
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return stub, srv.URL
+}
+
+// runStub 起桩跑一次验收，带回退出码与输出；normal 与 scale 两个正常模式必须以 0 退出。
+func runStub(t *testing.T, mode string, run func(string, io.Writer) int) (int, string) {
+	t.Helper()
+	_, base := startStub(t, mode)
 	var buf strings.Builder
-	code := run(srv.URL, &buf)
+	code := run(base, &buf)
 	if mode == "normal" || mode == "scale" {
 		if code != 0 {
 			t.Fatalf("exit %d stderr %s", code, buf.String())
 		}
 	}
-	return buf.String()
+	return code, buf.String()
 }
 
 type feedStub struct {
@@ -136,7 +151,24 @@ func (s *feedStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	case strings.HasSuffix(r.URL.Path, "/status"):
-		tick, seq := s.nextStatus()
+		s.mu.Lock()
+		s.statusHits++
+		hit := s.statusHits
+		s.mu.Unlock()
+		if s.mode == "scale-samplehang2" && hit == 3 {
+			// 第一次 /status 是开跑前读游标；采样器在 0 秒和 1 秒各发一次。
+			// 这里让 1 秒那次采样挂起不返回，直到验收结束窗口、取消请求。
+			select {
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Second):
+			}
+			return
+		}
+		tick, seq, broken := s.nextStatus()
+		if broken {
+			http.Error(w, "stub sample failure", http.StatusInternalServerError)
+			return
+		}
 		writeStubJSON(w, map[string]any{"logical_tick": tick, "last_event_seq": seq, "state": "running"})
 	case strings.HasSuffix(r.URL.Path, "/snapshot"):
 		writeStubJSON(w, map[string]any{
@@ -147,13 +179,23 @@ func (s *feedStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		after, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 		items := make([]any, 0, 5)
 		for seq := after + 1; seq <= after+5; seq++ {
-			items = append(items, s.event(seq))
+			body := s.event(seq)
+			if s.mode == "defect-turnover" {
+				// 只让 REST 侧的成交额偏离 WS 帧，制造 11 字段对照失败。
+				diverged := map[string]any{}
+				for k, v := range body {
+					diverged[k] = v
+				}
+				diverged["turnover_cents"] = "99999"
+				body = diverged
+			}
+			items = append(items, body)
 		}
 		writeStubJSON(w, map[string]any{"items": items})
 	case strings.HasSuffix(r.URL.Path, "/sectors") || strings.HasSuffix(r.URL.Path, "/bars"):
 		writeStubJSON(w, map[string]any{"items": []any{}})
 	case r.URL.Path == "/metrics":
-		s.writeMetrics(w)
+		s.writeMetrics(w, r)
 	case r.URL.Path == "/v1/stream":
 		s.stream(w, r)
 	default:
@@ -161,44 +203,112 @@ func (s *feedStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *feedStub) nextStatus() (string, string) {
+func (s *feedStub) nextStatus() (tick, seq string, broken bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.statusHits++
+	// 采样失败模式：首读起点成功。scale-sample500 其后每次采样都返回 500；scale-sample500once 只让第一次采样失败。
+	if s.mode == "scale-sample500" && s.statusHits > 1 || s.mode == "scale-sample500once" && s.statusHits == 3 {
+		return "", "", true
+	}
 	if s.mode == "scale" || s.mode == "scale-skip" {
-		return "8", "20"
+		return "8", "20", false
 	}
 	if s.statusHits == 1 {
-		return "1", "1"
+		return "1", "1", false
 	}
 	if s.mode == "tick-only" {
-		return "2", "1"
+		return "2", "1", false
 	}
-	return "3", "4"
+	return "3", "4", false
 }
 
-func (s *feedStub) writeMetrics(w http.ResponseWriter) {
+func (s *feedStub) writeMetrics(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.metricHits++
 	n := s.metricHits
 	s.mu.Unlock()
+	if s.mode == "scale-metricshang" && n > 1 || s.mode == "scale-pollhang" && n > 2 {
+		// 窗口后的指标读取挂起不返回，只等请求被取消：验收须靠自己的时限收场。
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+		}
+		return
+	}
 	filled := uint64(0)
 	if n > 1 {
 		filled = 10
 	}
 	w.Header().Set("Content-Type", "text/plain")
 	var b strings.Builder
+	if s.mode == "scale-p95flat" && n > 1 {
+		// 末取时把 0.25 桶也填满：窗口差值 p95 恰落 0.25 桶（等于门槛）。
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.01\"} 0\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.025\"} 0\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.05\"} 0\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.1\"} 0\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.25\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.5\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"1\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"2\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\n")
+		s.writeGauge(&b, n)
+		for _, name := range scaleTables {
+			b.WriteString("market_db_table_bytes{table=\"" + name + "\"} 1\n")
+		}
+		_, _ = w.Write([]byte(b.String()))
+		return
+	}
+	if s.mode == "scale-nogauge" && n > 1 {
+		// 末取缺水位行：判失败。
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\n")
+		b.WriteString("# EOF\n")
+		_, _ = w.Write([]byte(b.String()))
+		return
+	}
 	for _, bound := range []string{"0.01", "0.025", "0.05"} {
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} 0\n")
 	}
 	for _, bound := range []string{"0.1", "0.25", "0.5", "1", "2", "+Inf"} {
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} " + strconv.FormatUint(filled, 10) + "\n")
 	}
-	b.WriteString("market_event_last_committed 30\nmarket_event_last_dispatched 30\n")
+	s.writeGauge(&b, n)
 	for _, name := range scaleTables {
 		b.WriteString("market_db_table_bytes{table=\"" + name + "\"} 4096\n")
 	}
 	_, _ = io.WriteString(w, b.String())
+}
+
+// writeGauge 写出已提交、已发送两行水位。第 2 次读取起是窗口后的读取，各失败模式在此制造偏离。
+func (s *feedStub) writeGauge(b *strings.Builder, n int) {
+	committed, dispatched := "30", "30"
+	switch s.mode {
+	case "scale-nocatch":
+		// 窗口后已发送水位始终落后：追平必然超时。
+		dispatched = "20"
+	case "scale-rising":
+		// 窗口末已发送落后 10，须进入追平轮询；此后每次读取已提交再涨 10，已发送停在窗口末的已提交 40。
+		if n > 2 {
+			committed, dispatched = strconv.Itoa(20+10*n), "40"
+		} else {
+			committed, dispatched = "40", "30"
+		}
+	case "scale-pollhang", "scale-pollgaugetext":
+		// 窗口末取值同上，迫使进入追平轮询；轮询期的读取分别挂起、水位行非数字。
+		if n > 2 && s.mode == "scale-pollgaugetext" {
+			committed, dispatched = "abc", "abc"
+		} else {
+			committed, dispatched = "40", "30"
+		}
+	case "scale-gaugezero":
+		committed, dispatched = "0", "0"
+	case "scale-gaugeneg":
+		dispatched = "-1"
+	case "scale-gaugetext":
+		// 已发送行非数字：解析失败置 ok=false，已发送取零值，三子里只有「缺失」这一子命中。
+		dispatched = "abc"
+	}
+	b.WriteString("market_event_last_committed " + committed + "\nmarket_event_last_dispatched " + dispatched + "\n")
 }
 
 func (s *feedStub) stream(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +343,11 @@ func (s *feedStub) stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for i := 0; i < 8; i++ {
-		raw, _ := json.Marshal(s.event(start + int64(i)))
+		seq := start + int64(i)
+		if mode == "scale-midskip" && i >= 2 {
+			seq++ // 第三帧起整体后移一格：中段缺一个序号，首条仍紧接游标。
+		}
+		raw, _ := json.Marshal(s.event(seq))
 		writeCtx, cancel := context.WithTimeout(r.Context(), time.Second)
 		err := conn.Write(writeCtx, websocket.MessageText, raw)
 		cancel()
@@ -256,7 +370,24 @@ func (s *feedStub) event(seq int64) map[string]any {
 	if existing, ok := s.events[seq]; ok {
 		return existing
 	}
-	body := map[string]any{
+	// defect 模式：WS 帧与缓存共用体的 generated_at 去毫秒。
+	if s.mode == "defect-nomillis" {
+		body := s.buildEvent(seq)
+		body["generated_at"] = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		s.events[seq] = body
+		return body
+	}
+	body := s.buildEvent(seq)
+	if s.mode == "scale-slowevent" {
+		// 事件时间戳比墙钟早两秒：产生到收到的时距 p95 远超 1 秒门槛。
+		body["generated_at"] = time.Now().UTC().Add(-2 * time.Second).Format("2006-01-02T15:04:05.000Z07:00")
+	}
+	s.events[seq] = body
+	return body
+}
+
+func (s *feedStub) buildEvent(seq int64) map[string]any {
+	return map[string]any{
 		"market_id":      "stub",
 		"type":           "trade",
 		"event_seq":      strconv.FormatInt(seq, 10),
@@ -270,11 +401,225 @@ func (s *feedStub) event(seq int64) map[string]any {
 		"turnover_cents": "10000",
 		"schema_version": 1,
 	}
-	s.events[seq] = body
-	return body
 }
 
 func writeStubJSON(w http.ResponseWriter, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// S4.6-C：verify 判定器的两枚 defect 桩——11 字段对照被改值必挂、
+// generated_at 缺毫秒精度必挂。normal 自洽由 TestSmokeStubNormal 守护。
+func TestSmokeStubTurnoverMismatch(t *testing.T) {
+	code, stderr := runStub(t, "defect-turnover", func(base string, stderr io.Writer) int {
+		return verifySmokeWithin(base, "stub", stderr, 3*time.Second)
+	})
+	if code == 0 {
+		t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+	}
+	if !strings.Contains(stderr, "REST 不一致") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+}
+
+func TestSmokeStubNoMillis(t *testing.T) {
+	code, stderr := runStub(t, "defect-nomillis", func(base string, stderr io.Writer) int {
+		return verifySmokeWithin(base, "stub", stderr, 3*time.Second)
+	})
+	if code == 0 {
+		t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+	}
+	if !strings.Contains(stderr, "小数不足三位") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+}
+
+// S4.6-C Scale 判定收紧的失败桩：写入 p95 恰达 250ms 门槛、水位缺失，均须非零退出。
+func TestScaleStubWriteP95AtThreshold(t *testing.T) {
+	code, stderr := runStub(t, "scale-p95flat", func(base string, stderr io.Writer) int {
+		return verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: 700 * time.Millisecond})
+	})
+	if code == 0 {
+		t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+	}
+	if !strings.Contains(stderr, "写入 p95 达到 250 毫秒") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+}
+
+func TestScaleStubMissingGauge(t *testing.T) {
+	code, stderr := runStub(t, "scale-nogauge", func(base string, stderr io.Writer) int {
+		return verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: 700 * time.Millisecond})
+	})
+	if code == 0 {
+		t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+	}
+	if !strings.Contains(stderr, "水位指标缺失") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+}
+
+// S4.6-C 追平超时失败桩：窗口后已发送水位始终落后于窗口末已提交水位，须判失败。
+func TestScaleStubNeverCatchesUp(t *testing.T) {
+	code, stderr := runStub(t, "scale-nocatch", func(base string, stderr io.Writer) int {
+		return verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+	})
+	if code == 0 {
+		t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+	}
+	if !strings.Contains(stderr, "没有追平") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+}
+
+// S4.6-R2 追平期时限：窗口结束后指标读取挂起，验收须在「窗口结束起 catch」内非零退出并写明原因。
+func TestScaleStubMetricsHangAfterWindow(t *testing.T) {
+	cases := []struct {
+		name   string
+		mode   string
+		reason string
+	}{
+		{name: "窗口末读取挂起", mode: "scale-metricshang", reason: "metrics 读取失败。"},
+		{name: "追平轮询挂起", mode: "scale-pollhang", reason: "结束后 5 秒内没有追平。"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var elapsed time.Duration
+			code, stderr := runStub(t, tc.mode, func(base string, stderr io.Writer) int {
+				start := time.Now()
+				got := verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+				elapsed = time.Since(start)
+				return got
+			})
+			if code == 0 {
+				t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+			}
+			if !strings.Contains(stderr, tc.reason) {
+				t.Fatalf("stderr：%s", stderr)
+			}
+			// 挂起的读取由时限取消；多出 2 秒余量仍未结束，说明时限没有约束到这次读取。
+			if elapsed > stubWindow+stubCatch+2*time.Second {
+				t.Fatalf("耗时 %s，超出窗口加时限加 2 秒。stderr：%s", elapsed, stderr)
+			}
+		})
+	}
+}
+
+// S4.6-R2 固定追平目标：目标取窗口末已提交水位；轮询期间已提交继续上涨，已发送到达目标即判追平。
+func TestScaleStubCatchTargetFixed(t *testing.T) {
+	stub, base := startStub(t, "scale-rising")
+	var buf strings.Builder
+	code := verifyScaleRun(base, "stub", &buf, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+	stderr := buf.String()
+	if code != 0 {
+		t.Fatalf("退出码 %d，应为 0。stderr：%s", code, stderr)
+	}
+	// 窗口末已发送 30 落后已提交 40，验收必须轮询；第 3 次读取时已发送 40 到达目标，最新已提交已涨到 50。
+	if !strings.Contains(stderr, "已提交=40 已发送=30") {
+		t.Fatalf("stderr：%s", stderr)
+	}
+	stub.mu.Lock()
+	hits := stub.metricHits
+	stub.mu.Unlock()
+	if hits != 3 {
+		t.Fatalf("指标读取 %d 次，应为起点、窗口末与一次追平轮询。stderr：%s", hits, stderr)
+	}
+}
+
+// S4.6-R2 采样错误记录：/status 采样返回 500 须计入请求错误，输出带失败的偏移与原文。
+// 采样错误只记录不判失败；成功样本为 0 时才因「请求样本为空」非零退出。
+// 采样每秒一次，窗口收得晚会多采到一例，所以例数断言留了这个余量。
+func TestScaleStubSampleError(t *testing.T) {
+	t.Run("全部失败", func(t *testing.T) {
+		code, stderr := runStub(t, "scale-sample500", func(base string, stderr io.Writer) int {
+			return verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+		})
+		if code == 0 {
+			t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+		}
+		if !strings.Contains(stderr, "请求样本为空或请求 p95 不是有限数。") {
+			t.Fatalf("stderr：%s", stderr)
+		}
+		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "请求样本=0") || strings.Contains(stderr, "请求错误=0") {
+			t.Fatalf("stderr：%s", stderr)
+		}
+	})
+	t.Run("部分失败", func(t *testing.T) {
+		// 窗口放到 1.5 秒：第一例采样成功、第二例 500、之后的采样恢复成功。失败必须恰好 1 例，
+		// 成功样本 1 例或 2 例都算（第三例在窗口结束前采完与否不影响判定）。
+		code, stderr := runStub(t, "scale-sample500once", func(base string, stderr io.Writer) int {
+			return verifyScaleRun(base, "stub", stderr, scaleOptions{window: 1500 * time.Millisecond, clients: 1, catch: stubCatch})
+		})
+		if code != 0 {
+			t.Fatalf("退出码 %d，应为 0。stderr：%s", code, stderr)
+		}
+		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "请求错误=1") || strings.Contains(stderr, "请求样本=0") {
+			t.Fatalf("stderr：%s", stderr)
+		}
+	})
+}
+
+// hasSampleError 判断输出是否记下了第 n 例采样失败的偏移与原文（status 500）。
+func hasSampleError(out string, n int) bool {
+	return strings.Contains(out, "scale 请求错误 "+strconv.Itoa(n)+" t=") && strings.Contains(out, "s status 500\n")
+}
+
+// S4.6-R2 非法水位：已提交为 0、已发送为负、已发送非数字，窗口末读取须非零退出并写明原因；
+// 追平轮询期读到非数字水位走另一条只差前缀的原因，一并覆盖。
+func TestScaleStubInvalidGauge(t *testing.T) {
+	cases := []struct {
+		name   string
+		mode   string
+		reason string
+	}{
+		{name: "已提交为 0", mode: "scale-gaugezero", reason: "水位指标缺失或非法。"},
+		{name: "已发送为负", mode: "scale-gaugeneg", reason: "水位指标缺失或非法。"},
+		{name: "已发送非数字", mode: "scale-gaugetext", reason: "水位指标缺失或非法。"},
+		{name: "轮询期非数字", mode: "scale-pollgaugetext", reason: "追平轮询水位指标缺失或非法。"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stderr := runStub(t, tc.mode, func(base string, stderr io.Writer) int {
+				return verifyScaleRun(base, "stub", stderr, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+			})
+			if code == 0 {
+				t.Fatalf("退出码 0，应非零。stderr：%s", stderr)
+			}
+			// 连同换行整行匹配：窗口末与追平轮询两条原因只差前缀，不能互相顶替。
+			if !strings.Contains(stderr, "\n"+tc.reason+"\n") {
+				t.Fatalf("stderr：%s", stderr)
+			}
+		})
+	}
+}
+
+// 收到事件 p95 小于 1 秒是必验门槛：事件时间戳早两秒时必须判失败。
+func TestScaleStubReceiveP95AtThreshold(t *testing.T) {
+	code, stderr := runStub(t, "scale-slowevent", func(base string, out io.Writer) int {
+		return verifyScaleRun(base, "stub", out, scaleOptions{window: 700 * time.Millisecond, clients: 1, catch: 300 * time.Millisecond})
+	})
+	if code == 0 || !strings.Contains(stderr, "收到事件 p95 达到 1 秒。") {
+		t.Fatalf("退出码 %d，stderr：%s", code, stderr)
+	}
+}
+
+// 压测中段缺一个序号时必须判失败（首条仍紧接游标，所以拦它的是中段连续性检查）。
+func TestScaleStubMidStreamGap(t *testing.T) {
+	code, stderr := runStub(t, "scale-midskip", func(base string, out io.Writer) int {
+		return verifyScaleRun(base, "stub", out, scaleOptions{window: 700 * time.Millisecond, clients: 1, catch: 300 * time.Millisecond})
+	})
+	if code == 0 || !strings.Contains(stderr, "订阅 1 序号不连续。") {
+		t.Fatalf("退出码 %d，stderr：%s", code, stderr)
+	}
+}
+
+// 窗口结束时仍在途的采样请求被验收自己取消，不算请求失败：第一轮压测「请求错误=1」
+// 的误报就是它造成的。窗口 1.3 秒：0 秒那次采样成功计入，1 秒那次挂在途中被取消。
+func TestScaleStubOwnCancelNotAFailure(t *testing.T) {
+	code, stderr := runStub(t, "scale-samplehang2", func(base string, out io.Writer) int {
+		return verifyScaleRun(base, "stub", out, scaleOptions{window: 1300 * time.Millisecond, clients: 1, catch: 300 * time.Millisecond})
+	})
+	if code != 0 || !strings.Contains(stderr, "请求错误=0 ") || strings.Contains(stderr, "scale 请求错误") {
+		t.Fatalf("退出码 %d，stderr：%s", code, stderr)
+	}
 }

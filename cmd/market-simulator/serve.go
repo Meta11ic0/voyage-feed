@@ -66,6 +66,29 @@ func serveCommand(args []string, stderr io.Writer) int {
 	return 0
 }
 
+// 停机预算：等在途事务、等 HTTP 收尾、等连接池关闭，合计 13 秒，须小于三份
+// compose 的 stop_grace_period（15 秒）。改动任何一项都要连着看那个宽限。
+const (
+	genStopWait         = 10 * time.Second
+	httpShutdownTimeout = 2 * time.Second
+	poolCloseTimeout    = 1 * time.Second
+	readHeaderTimeout   = 5 * time.Second
+)
+
+// genExitAction 把生成器的返回错误映射为进程处置：0 表示正常收尾无需动作，
+// 1 表示退出交容器重启（锁冲突与其余意外错误均退出，后者附脱敏详情）。
+func genExitAction(runErr error) (int, string) {
+	if runErr == nil {
+		return 0, ""
+	}
+	if errors.Is(runErr, store.ErrMarketLocked) {
+		// 两种成因都提示：另一个进程在写同一市场，或本进程上一条连接
+		// 尚未被数据库回收（断开没有传到数据库）。
+		return 1, runErr.Error() + "：另一个进程正在写同一市场，或本进程上一条连接尚未被数据库回收"
+	}
+	return 1, fmt.Sprintf("生成器意外退出，交容器重启：%s", store.RedactSecrets(runErr.Error()))
+}
+
 type service struct {
 	URL    string
 	done   chan struct{}
@@ -164,8 +187,10 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 	}
 	hub := stream.NewHub()
 	api := &httpapi.Server{
-		MarketID: cfg.MarketID, Interval: cfg.Interval, Pool: pool, Hub: hub, MaxClients: cfg.MaxClients,
+		MarketID: cfg.MarketID, Interval: cfg.Interval, Pool: pool, Hub: hub,
+		Log: slog.Default(),
 	}
+	hub.MaxClients = cfg.MaxClients
 	hub.Fetch = api.Fetch
 	hub.Watermark = api.Watermark
 	hub.PrepareSnapshot = api.PrepareSnapshot
@@ -183,7 +208,7 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 	if cfg.SendBuffer > 0 {
 		listener = bufListener{Listener: listener, size: cfg.SendBuffer}
 	}
-	srv := &http.Server{Handler: api.Handler()}
+	srv := newHTTPServer(api)
 	go srv.Serve(listener)
 	go hub.Run(ctx)
 	type generation struct {
@@ -226,6 +251,7 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 				api.NoteDBError()
 				api.SetLocked(false)
 			},
+			OnMaintainSuccess: api.NoteMaintainSuccess,
 			OnCommit: func(result store.StepResult, elapsed time.Duration) {
 				api.Observe(result.LastSeq, result.Tick, elapsed)
 			},
@@ -242,9 +268,11 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 			}
 			genMu.Unlock()
 			close(handle.done)
-			if runErr != nil && strings.Contains(runErr.Error(), "同市场已经启动") {
-				fmt.Fprintln(os.Stderr, runErr.Error())
-				os.Exit(1)
+			if action, msg := genExitAction(runErr); action > 0 {
+				// 锁冲突立即退出；其他意外错误同样退出交容器重启，
+				// 不留 HTTP 可答而生成器缺失的僵尸窗口。
+				fmt.Fprintln(os.Stderr, msg)
+				os.Exit(action)
 			}
 		}()
 		return nil
@@ -261,17 +289,17 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		genMu.Unlock()
 		if handle != nil {
 			handle.cancel()
-			timer := time.NewTimer(10 * time.Second)
+			timer := time.NewTimer(genStopWait)
 			select {
 			case <-handle.done:
 				timer.Stop()
 			case <-timer.C:
 			}
 		}
-		shut, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shut, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 		_ = srv.Shutdown(shut)
 		cancel()
-		pool.Close()
+		closePoolWithin(pool, poolCloseTimeout)
 		close(done)
 	}()
 	return &service{
@@ -317,8 +345,12 @@ func (b bufListener) Accept() (net.Conn, error) {
 	return conn, nil
 }
 
+// prepareRetryLogInterval 是准备市场期间两条「数据库尚未就绪」日志之间的最小间隔。
+const prepareRetryLogInterval = 30 * time.Second
+
 func prepareMarket(ctx context.Context, cfg serveConfig) error {
 	backoff := 250 * time.Millisecond
+	var lastLog time.Time
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -329,6 +361,12 @@ func prepareMarket(ctx context.Context, cfg serveConfig) error {
 		}
 		if !temporary(err) {
 			return err
+		}
+		// 走到这里的只剩「数据库暂时连不上」：等是正常的，但等久了不能一声不吭。
+		// 首次失败记一条，之后每 30 秒提醒一次。
+		if lastLog.IsZero() || time.Since(lastLog) >= prepareRetryLogInterval {
+			slog.Default().Warn("数据库尚未就绪，准备市场失败，稍后重试", "market_id", cfg.MarketID, "err", store.RedactSecrets(err.Error()))
+			lastLog = time.Now()
 		}
 		timer := time.NewTimer(backoff)
 		select {
@@ -360,7 +398,7 @@ func prepareOnce(ctx context.Context, cfg serveConfig) error {
 	if raw == nil {
 		raw, err = os.ReadFile(cfg.DatasetPath)
 		if err != nil {
-			return fmt.Errorf("数据集文件 %s 无法读取。", cfg.DatasetPath)
+			return store.Permanent(fmt.Errorf("数据集文件 %s 无法读取。", cfg.DatasetPath))
 		}
 	}
 	_, err = store.Publish(ctx, conn, store.PublishConfig{
@@ -384,13 +422,46 @@ func savedOrigin(ctx context.Context, conn *pgx.Conn, cfg serveConfig) (time.Tim
 	}
 	origin = origin.UTC().Truncate(time.Second)
 	if cfg.Start != nil && !cfg.Start.Equal(origin) {
-		return time.Time{}, fmt.Errorf("环境变量 MARKET_START_TIME 与已保存起点冲突。")
+		return time.Time{}, store.Permanent(fmt.Errorf("环境变量 MARKET_START_TIME 与已保存起点冲突。"))
 	}
 	return origin, nil
 }
 
+// newHTTPServer 构造 HTTP 服务。请求头限时：残缺或慢速的请求头不能长期占住连接。
+func newHTTPServer(api *httpapi.Server) *http.Server {
+	return &http.Server{Handler: api.Handler(), ReadHeaderTimeout: readHeaderTimeout}
+}
+
+// closePoolWithin 关闭连接池，最多等 limit。数据库停顿期间有查询在途时，借出的
+// 连接要等驱动取消请求收尾（最长约 15 秒）才归还，不能让它拖过容器停止宽限；
+// 到时限后在途连接随进程退出一并断开。
+func closePoolWithin(pool *pgxpool.Pool, limit time.Duration) {
+	closeWithin(limit, pool.Close)
+}
+
+func closeWithin(limit time.Duration, shutdown func()) {
+	closed := make(chan struct{})
+	go func() {
+		shutdown()
+		close(closed)
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-closed:
+	case <-timer.C:
+	}
+}
+
+// temporary 判断准备市场时的错误是否该重试。重试也不会成功的有三类：本程序自己
+// 判定的配置或数据问题（以 store.Permanent 标记，未知模型版本的哨兵同属此类）、
+// 数据库的明确拒绝（口令错误、库不存在、约束冲突、权限不足）、文案里带旧标记词的；
+// 其余按「数据库暂时连不上」重试。
 func temporary(err error) bool {
 	if err == nil {
+		return false
+	}
+	if store.IsPermanent(err) || errors.Is(err, store.ErrUnsupportedModel) || store.Rejected(err) {
 		return false
 	}
 	text := err.Error()

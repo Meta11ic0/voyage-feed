@@ -12,22 +12,39 @@ httpapi/                REST 查询、WebSocket 接入、健康检查与监控
 stream/                 订阅分发：水位跟踪、断线重连协议
 dataset/                角色资料解析与发布文件构建（资料只作用于初始化和分类）
 data/                   发布文件（dev.json / scale.json / release/one-piece.json）
-compose.yaml            开发环境（one-piece-dev，端口 8787）
-compose.full.yaml       正式环境（one-piece-c1198-v2，端口 8789）
-compose.scale.yaml      压测环境（one-piece-scale，1,500 标的，端口 8788）
+compose.yaml            开发环境（项目 voyage-feed-v2，市场 one-piece-dev，端口 8787）
+compose.full.yaml       正式环境（项目 market-simulator-full-v2，市场 one-piece-c1198-v2，端口 8789）
+compose.scale.yaml      压测环境（项目 market-simulator-scale-v2，市场 one-piece-scale，1,500 标的，端口 8788）
+scripts/preflight.sh    环境预检（工具链、镜像、容器网络、数据卷）
 ```
 
 角色数据只决定初始标的池、初始价格和板块分类；市场启动后每只标的的涨跌独立随机，与其人气和剧情无关。引擎是随机生成成交，不是撮合。
 
 ## 快速开始
 
-只运行服务只需要 Docker。用到下面两类工具时的已知坑（详见 PLAN「环境与依赖」节）：主机 `go` 不在 PATH 时用全路径 `/usr/local/go/bin/go`；Docker Hub 拉取超时先配镜像加速器，Go 模块用 `GOPROXY=https://goproxy.cn,direct`。WebSocket 客户端获取方式见「查询与订阅」。
+只运行服务只需要 Docker（含 Compose v2）。照做「查询与订阅」里的示例还需要 `curl` 和 `python3`，命令行订阅要另外下载 `websocat`（下载命令见该节）；「环境与验收」和「数据重建」两节的命令需要主机上有 Go 1.25。本文的命令由代理在 Ubuntu 24.04 + Docker 上按出现顺序执行过一遍（两条会一直跟随的命令是加超时跑的），结果见 RECORD 2026-11-25 23:55 条；浏览器脚本和下面的模块代理覆盖示例没有执行过。已知的环境坑（主机 `go` 不在 PATH、镜像拉取超时、容器间网络不通）见 PLAN「环境与依赖（跨机器同步用）」一节，换机首跑先执行 `sh scripts/preflight.sh`。
 
 ```sh
-docker compose up -d --build --wait     # 起开发环境（数据库 + 行情进程）
+docker compose up -d --build --wait     # 起开发环境（数据库 + 行情进程），首次会构建镜像
 docker compose ps                       # 两个容器都应为 healthy
 curl http://127.0.0.1:8787/readyz       # 返回 ok
 ```
+
+构建镜像时，容器内的 Go 模块代理默认是 `https://goproxy.cn,direct`（国内镜像）。换到别的网络环境时用环境变量 `VF_BUILD_GOPROXY` 覆盖，例如 `VF_BUILD_GOPROXY=https://proxy.golang.org,direct docker compose up -d --build`。构建日志会打印生效的代理地址和模块清单，模块来源可以从日志里查到。
+
+查看日志与重启：
+
+```sh
+docker compose logs -f --tail 100 market   # 行情进程日志；-f 会一直跟随，Ctrl+C 退出
+docker compose restart market              # 重启行情进程，数据库卷与水位保留
+```
+
+行情进程正常运行时不写日志，只有告警、错误和恢复才有输出；确认行情在走看 `/status`。
+
+- **重启期间**：请求可能被拒绝连接（`curl` 报 `Connection refused`）、被重置，或者挂到客户端超时；就绪探测在本机三次实测里没有出现 503。以 `/readyz` 返回 `ok` 为恢复标志，三次都在 2.2 秒左右恢复。
+- **进程崩溃**：行情进程自行异常退出后（例如写锁冲突、未预期的错误），容器按 `restart: unless-stopped` 自动重启，从持久水位接续；退出原因还在时会反复重启。数据库容器同样配置了自动重启（没有实测）。人为停止不会被自动拉起：`docker compose stop`、`down` 是这样，本机实测 `docker compose kill` 也是。
+- **启动失败**：连不上数据库时进程会等待并自动重试，首次失败和之后每 30 秒记一条「数据库尚未就绪」。数据库明确拒绝（口令错误、库不存在、发布文件里的数据违反约束、权限不足），或配置与已保存值不一致时，进程立即以退出码 1 退出并打印原因；容器随后会按重启策略反复拉起（拉起节奏没有实测），看日志找原因。
+- **数据库停顿**（连接挂住、请求不返回）：约 5 秒没有新提交后 `/readyz` 应答 503，在这之前它也挂着，直到客户端超时；一步事务 10 秒超时后，生成器放弃这条连接并释放写锁；数据库恢复后自动重新取锁、从持久水位接续，事件序号不缺。停顿期间 REST 查询没有时限，会挂到客户端超时，这是已知边界。停顿中执行停机本机实测 11 秒多，上限约 13 秒。
 
 停止并保留数据卷（**`down -v` 会删掉已有行情，不要用**）：
 
@@ -37,24 +54,59 @@ docker compose down
 
 再次 `up` 复用同一个卷和市场，行情从停机时的水位继续，停机期间模拟时间暂停、不追真实时间。
 
-查看日志与重启：
+### 两个基线：旧卷与新卷
+
+本机的 Compose 项目名带 `-v2`，对应 `random-v2` 规则的数据卷；改名前的项目名 `voyage-feed`、`market-simulator-full`、`market-simulator-scale` 对应 `random-v1` 规则的旧卷。**同一个 `market_id` 在旧卷和新卷里是两个互不相干的市场**（例如 `one-piece-dev` 在 `voyage-feed_db-data` 里是 v1 市场，在 `voyage-feed-v2_db-data` 里是另一个 v2 市场）。当前 `/status` 的 `model_version` 说明在用的是哪一个。
+
+启动旧基线（例如做对照或回滚）时显式指定旧项目名，并且**不要带 `--build`**，否则会用新代码覆盖旧镜像。两套开发环境都占 8787 端口，不能同时运行。上一节的停止步骤如果没做，先执行 `docker compose down`。
 
 ```sh
-docker compose logs -f --tail 100 market   # 行情进程日志
-docker compose restart market              # 重启行情进程，数据库卷与水位保留
+docker compose -p voyage-feed up -d --wait
+curl http://127.0.0.1:8787/v1/markets/one-piece-dev/status    # model_version 应为 random-v1
+docker compose -p voyage-feed down
+docker compose up -d --wait                                  # 回到新基线，下面各节都假设它在运行
 ```
 
-备份与恢复：行情数据在命名卷（如 `voyage-feed_db-data`）里，备份前先 `docker compose stop market` 再对卷做备份（pg_dump 或卷级备份）。**恢复较早的备份会使事件序号回退，必须发布新的 `MARKET_ID` 重建市场，不能原 ID 覆盖**（见 DESIGN §7.1）。
+旧开发、旧压测项目的 `latest` 仍是 S4.6 之前的构建。旧正式项目（`-p market-simulator-full`）的 `latest` 已是 S4.6 之后的构建，不带 `--build` 起来的也是新代码接续 v1 市场。要回到 S4.6 之前的二进制，先执行 `docker tag market-simulator-full-market:pre-s4.6 market-simulator-full-market:latest`。
+
+### 备份与恢复
+
+行情数据在命名卷里（开发环境是 `voyage-feed-v2_db-data`）。用 `pg_dump` 备份成自定义格式：
+
+```sh
+docker compose exec -T db pg_dump -U voyage -d voyage -Fc > voyage-$(date +%F).dump
+docker compose exec -T db pg_restore --list < voyage-$(date +%F).dump > /dev/null && echo 备份文件可读
+```
+
+再把备份恢复到一个空库里看一眼（不要覆盖正在使用的库）。文件名里的日期取的是备份当天，恢复更早的备份时把 `voyage-$(date +%F).dump` 换成实际的文件名：
+
+```sh
+docker compose exec -T db createdb -U voyage voyage_restore
+docker compose exec -T db pg_restore -U voyage -d voyage_restore < voyage-$(date +%F).dump
+docker compose exec -T db psql -U voyage -d voyage_restore -tAc "SELECT count(*) FROM market_events"
+docker compose exec -T db psql -U voyage -d voyage -tAc "SELECT count(*) FROM market_events"
+docker compose exec -T db dropdb -U voyage voyage_restore
+```
+
+上面这几条验证到「备份能恢复进一个空库」。行情进程在跑时两个行数会差几行（备份之后又有新成交），属正常。**让服务改用恢复出的数据继续运行没有验证过**：恢复较早的备份会让事件序号回退，连过的客户端会把重用的序号当成已读，规则是恢复后以**新的 `MARKET_ID`** 运行（见 DESIGN §7.1）。目前没有把恢复出的数据改挂到新市场 ID 的工具，需要手工改五张表里的 `market_id`，这一步既没有实现也没有验证。
+
+导出逐笔做研究时带上模型版本，新旧版本的数据不要混用（在开发环境里执行，文件落在当前目录）：
+
+```sh
+docker compose exec -T db psql -U voyage -d voyage -c "\copy (SELECT m.model_version, e.* FROM market_events e JOIN market_instances m USING (market_id) WHERE m.market_id = 'one-piece-dev') TO STDOUT CSV HEADER" > events.csv
+```
 
 ## 查询与订阅
 
 ```sh
-# 市场状态（logical_tick 和 last_event_seq 持续前进）
+# 市场状态（logical_tick 和 last_event_seq 持续前进；model_version 说明规则版本）
 curl http://127.0.0.1:8787/v1/markets/one-piece-dev/status
 
 # 快照 / 逐笔 / 板块 / K 线
 curl http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot
-curl 'http://127.0.0.1:8787/v1/markets/one-piece-dev/events?after_seq=0&limit=5'
+# 历史从保留边界内读取：游标取 first_retained_seq - 1（写死 0 的话，逐笔清理后会得到 410）
+FIRST=$(curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/status | python3 -c 'import json, sys; print(json.load(sys.stdin)["first_retained_seq"])')
+curl -s "http://127.0.0.1:8787/v1/markets/one-piece-dev/events?after_seq=$((FIRST - 1))&limit=5"
 curl http://127.0.0.1:8787/v1/markets/one-piece-dev/sectors
 curl 'http://127.0.0.1:8787/v1/markets/one-piece-dev/bars?symbol=D14001F4649BOP&interval=1m'
 ```
@@ -62,29 +114,52 @@ curl 'http://127.0.0.1:8787/v1/markets/one-piece-dev/bars?symbol=D14001F4649BOP&
 按名称找标的（接口不支持按名称过滤，取列表后本地搜；列表按 `next_after_symbol` 翻页）：
 
 ```sh
-curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/instruments   | jq '.items[] | select(.name | test("路飞")) | {symbol, name, sector}'
+curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/instruments | python3 -c '
+import json, sys
+for item in json.load(sys.stdin)["items"]:
+    if "路飞" in item["name"]:
+        print(item["symbol"], item["name"], item["sector"])'
 ```
 
-WebSocket 订阅（用 `websocat`，或任何 WebSocket 客户端；两者都没有时见下方浏览器备选）：
+WebSocket 订阅（用 `websocat`，或任何 WebSocket 客户端；不想装工具时见下方浏览器备选）。`websocat` 不是预装工具，Ubuntu 24.04 的默认软件源里也没有它。从 [GitHub Releases](https://github.com/vi/websocat/releases) 下载静态二进制到当前目录就能用，不用安装：
 
 ```sh
-websocat 'ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=0'
+curl -L -o websocat https://github.com/vi/websocat/releases/download/v1.14.2/websocat.x86_64-unknown-linux-musl
+chmod +x websocat && ./websocat --version
 ```
 
-`websocat` 不是预装工具：Ubuntu 23.04+ 可 `sudo apt install websocat`，22.04 默认源没有此包，从 [GitHub Releases](https://github.com/vi/websocat/releases) 下载静态二进制（`x86_64-unknown-linux-musl`，`chmod +x` 后移入 PATH）。
+订阅（Ctrl+C 退出；已经把它放进 PATH 的话，把 `./websocat` 写成 `websocat`）。要在交互式终端里运行：`websocat` 在标准输入结束时也会跟着退出：
 
-不装任何东西的浏览器备选：先在浏览器打开 `http://127.0.0.1:8787/readyz`（看到 `ok` 说明浏览器可达服务；别在 https 页面的控制台连 `ws://`，会被拦截），按 F12 在控制台粘贴：
+```sh
+# 游标取有效快照的 as_of_seq：从快照时刻之后开始收（不要写死 0，清理后会 410）
+AS_OF=$(curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot | python3 -c 'import json, sys; print(json.load(sys.stdin)["as_of_seq"])')
+./websocat "ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=$AS_OF"
+```
+
+不装任何东西的浏览器备选。先在浏览器打开 `http://127.0.0.1:8787/readyz`（看到 `ok` 说明浏览器可达服务），按 F12 在**这个页面**的控制台粘贴：
 
 ```js
+const base = 'http://127.0.0.1:8787/v1/markets/one-piece-dev';
 let last = 0;
-const ws = new WebSocket('ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=0');
-ws.onmessage = e => { const m = JSON.parse(e.data); console.log(m); if (m.event_seq) last = Number(m.event_seq); };
-ws.onclose = e => console.log('关闭码', e.code, '最后连续序号', last);
+let ws;
+const open = (afterSeq) => {
+  ws = new WebSocket(`ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=${afterSeq}`);
+  ws.onmessage = e => { const m = JSON.parse(e.data); console.log(m); if (m.event_seq) last = Number(m.event_seq); };
+  ws.onclose = e => console.log('关闭码', e.code, '最后连续序号', last);
+};
+// 游标取有效快照的 as_of_seq（不写死 0：逐笔清理后 0 会得到 410）
+fetch(base + '/snapshot').then(r => r.json()).then(s => open(Number(s.as_of_seq)));
 ```
 
-主动断线用 `ws.close()`；重连时把 `last` 填回 `after_seq` 再执行一遍。连接每 5 秒发心跳（不占序号、携带已提交水位），长时间无成交也可用它判活；心跳里的序号可能领先你实收的，属正常。
+三点注意：
 
-连接后先收 `subscribed`（含 `replay_until_seq`），再收补发与实时业务事件。断开后用**最后连续消费的业务序号**重连续订；服务端返回 1013 关闭码时（可能是队列满或恢复断开，不依赖关闭文案判断），同样按最后连续序号重连。游标早于保留边界得到 410，需重新取快照再订阅；缺口超过 1024 得到 409，先用 `/events` 补历史。停止/重启期间新订阅返回 503 `shutting_down`，属可重试错误，退避重试并以 `/readyz` 通过为恢复标志。
+- **页面地址要和脚本连的地址同源**。脚本先用 `fetch` 取快照、再连 WebSocket，两步都受同源限制。页面用 `http://localhost:8787` 打开而脚本连 `127.0.0.1`，或者页面是本地文件（地址栏是 `file://`）时，第一步的 `fetch` 就被浏览器按跨域拦下（控制台报 `Failed to fetch` 一类错误），走不到建立连接那一步。不带 Origin 的本地程序（如 `websocat`）不受这条限制。
+- **别在 https 页面的控制台连 `ws://`**，浏览器会按混合内容拦截。
+- **要单独验证跨域 WebSocket 握手**，先在 `127.0.0.1` 的同源页面等到成交，再执行 `ws.close()`，记下打印的最后连续序号。随即打开 `http://localhost:8787/readyz`，重新粘贴脚本。看到 `Failed to fetch` 后执行 `open()`，括号里手填刚才记下的数字。Chromium 控制台会显示握手 HTTP 403，脚本会打印关闭码 1006。如果先收到 409 或 410，回到同源页取一个更新的序号再试。
+
+主动断线用 `ws.close()`；重连时执行 `open(last)`，把最后连续消费的业务序号填回去。连接每 5 秒发一次心跳（不占序号），长时间没有成交也能靠它确认连接是活的。心跳里的 `last_event_seq` 是当前进程最近一次提交的序号：进程刚启动、第一步提交前是 0，平时可能领先你实收的，都属正常；它只用来判活，续订游标始终用最后连续消费的业务序号。
+
+连接后先收 `subscribed`（含 `replay_until_seq`），再收补发与实时业务事件。断开后用**最后连续消费的业务序号**重连续订；服务端返回 1013 关闭码时（可能是队列满或恢复断开，不依赖关闭文案判断），同样按最后连续序号重连。游标早于保留边界得到 410，需重新取快照再订阅；缺口超过 1024 得到 409，先用 `/events` 补历史。停止/重启期间：进程还在收请求时新订阅返回 503 `shutting_down`，属可重试错误，退避重试并以 `/readyz` 通过为恢复标志。
 
 ## 数据口径（重要）
 
@@ -100,12 +175,13 @@ ws.onclose = e => console.log('关闭码', e.code, '最后连续序号', last);
 - **比率字段**：`change_pct` 等是比率（0.01 = 1%），字段单位详见 DESIGN 第 12 节。
 - **K 线查询**：`to` 只按 K 线起点筛选，返回周期的 `end_time` 可以晚于 `to`；未走完的周期 `complete=false`，其字段可能被后续请求改写，研究回测只用 `complete=true` 的周期。
 - **流通比例**按角色身份近似：阵营负责人 30%、核心成员 50%、普通成员 70%、未知 50%。这是模型假设，不是交易所的自由流通盘。
+- **模型版本**：`/status` 的 `model_version` 标明市场用的规则，新建市场一律是 `random-v2`。`random-v2` 的取整对涨跌对称；旧卷里的市场沿用 `random-v1`，它的取整在少数整数价位有单侧向上的微小偏差——**偏差有多大没有测过**，只知道方向。做漂移研究前先看版本，新旧版本的数据不要混成一个样本。
 - **初始条件是构造性的**：初始价（人气档）、初始市值（章节数权重）与板块（阵营）在启动时由人物资料确定性生成，三者的截面相关不是市场信息；启动后的一切变动才是随机的。
-- **这些不是故障**：市场全天运行没有开收盘；单只标的几十秒无成交、订阅流只见心跳是正常；「最新价」为空只是尚未成交，看参考价；停止/重启期间 503 `shutting_down` 属预期，退避重试、`/readyz` 通过即恢复；重启后从停机水位继续、模拟时间暂停不补涨；服务只绑本机（127.0.0.1），别的设备打不开是设计不是坏了。
+- **这些不是故障**：市场全天运行没有开收盘；单只标的几十秒无成交、订阅流只见心跳是正常；「最新价」为空只是尚未成交，看参考价；重启期间连接被拒、停止期间 503 `shutting_down` 属预期，退避重试、`/readyz` 通过即恢复；重启后从停机水位继续、模拟时间暂停不补涨；服务只绑本机（127.0.0.1），别的设备打不开是设计不是坏了。
 
 ## 环境与验收
 
-三环境宿主端口 8787/8788/8789 都只绑定 127.0.0.1 回环、外部不可达；下文 verify 命令里的 8787 是容器内视角。自动验收未覆盖的场景清单见 RECORD 2026-11-19 11:20 补注。
+三环境宿主端口 8787/8788/8789 都只绑定 127.0.0.1 回环、外部不可达；下文 verify 命令里的 8787 是容器内视角。自动验收未覆盖或没有验证的场景，见 PLAN「S4.6 第二轮修订」末尾的登记表与 RECORD 2026-11-25 20:54 条；更早的见 RECORD 2026-11-19 11:20 补注。
 
 环境准备（镜像、代理、已知环境坑）见 [PLAN.md](PLAN.md) 的「环境与依赖（跨机器同步用）」章节。
 
@@ -119,21 +195,26 @@ docker build --target test .
 # 独立数据库集成测试（两步分包，运行器已内置）
 docker compose --profile test build integration
 docker compose --profile test run --rm integration
+docker compose --profile test stop test-db              # 测试用的数据库容器不会自己停，用完停掉
 
 # 开发 Smoke（水位上涨、快照/逐笔/K 线、断线重连、REST 对照）
 docker compose exec -T market /app/market-simulator verify \
   --base-url http://127.0.0.1:8787 --market one-piece-dev --profile smoke
 
 # 正式环境与压测环境（独立端口与数据卷）
-docker compose -p market-simulator-full -f compose.full.yaml up -d --build --wait
-docker compose -p market-simulator-full -f compose.full.yaml exec -T market \
+docker compose -f compose.full.yaml up -d --build --wait
+docker compose -f compose.full.yaml exec -T market \
   /app/market-simulator verify --base-url http://127.0.0.1:8787 \
   --market one-piece-c1198-v2 --profile smoke
 
-docker compose -p market-simulator-scale -f compose.scale.yaml up -d --build --wait
-docker compose -p market-simulator-scale -f compose.scale.yaml exec -T market \
+docker compose -f compose.scale.yaml up -d --build --wait
+docker compose -f compose.scale.yaml exec -T market \
   /app/market-simulator verify --base-url http://127.0.0.1:8787 \
   --market one-piece-scale --profile scale   # 60 秒十路订阅压测
+
+# 正式与压测环境用完停掉（数据卷保留）
+docker compose -f compose.full.yaml down
+docker compose -f compose.scale.yaml down
 ```
 
 集成测试需要 `DATABASE_URL` 与 `ADMIN_DATABASE_URL` 两个环境变量（compose 运行器已内置）；宿主直跑时一律加 `-count=1`。验收通过条件以各命令退出码为准。
@@ -155,8 +236,10 @@ go run ./cmd/market-simulator dataset build \
   --out data/release/one-piece.json
 ```
 
-换市场时使用新的 `MARKET_ID`（`compose.full.yaml` 的环境变量与 healthcheck 两处同步），不要修改已有市场的种子或数据集；历史市场数据保留在同一个库里。正式板块标签多为自动归类，仅 17 个白名单板块经人工核对（68 条身份补录），其余 234 个板块含已知噪声、未经逐一验收，不作为研究依据（详见 RECORD 2026-11-19 12:06）。
+`dataset fetch` 在 `data/raw/` 下已有快照时，每次都把结果存进 `data/raw/<时间戳>/`（内容相同也会存一份，约 2.4 MB），不覆盖现有的 `data/raw/` 下那几份文件；上面的构建命令读的是现有的那份。要用新快照重建，把输入路径换成新快照目录。源文件一变 `dataset_id` 就会变，即使算出的标的完全相同，已发布的市场也不能直接换用，要换新的 `MARKET_ID`。
 
-容量参考：`market_events` 稳态约为「事件速率 × 7 × 86400」行（正式约 1850 万行）；`bars_1m` 无保留上限，正式约每分钟填充率 70% 计 ≈155 万行/日。磁盘监控用 `/metrics` 的 `market_db_table_bytes`。
+换市场时使用新的 `MARKET_ID`（`compose.full.yaml` 的环境变量与 healthcheck 两处同步），不要修改已有市场的种子或数据集；历史市场数据保留在同一个库里。库里出现程序不认识的模型版本、或配置与已保存值不一致时，启动会直接失败并打印原因，进程自己不重试。正式板块标签多为自动归类，仅 17 个白名单板块经人工核对（68 条身份补录），其余 234 个板块含已知噪声、未经逐一验收，不作为研究依据（详见 RECORD 2026-11-19 12:06）。
+
+容量参考（压测库实测，含索引：逐笔约 310 字节/行，1 分钟 K 线约 225 字节/根）：`market_events` 稳态约为「事件速率 × 7 × 86400」行，正式市场约 1850 万行、约 5.7 GB；`bars_1m` 无保留上限，正式约每分钟填充率 70% 计 ≈155 万行/日、约 350 MB/日。这两个数字取自压测库，正式库没有单独测量；7 日清理还没有真实发生过，清理后的体积没有测。磁盘监控用 `/metrics` 的 `market_db_table_bytes`。
 
 更多接口字段与参数详见 [DESIGN.md](DESIGN.md)；实施过程见 [RECORD.md](RECORD.md)。

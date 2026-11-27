@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -27,13 +28,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_cursor", "after_seq 无效", nil)
 		return
 	}
-	if s.MaxClients > 0 && s.Hub.Clients() >= s.MaxClients {
-		writeError(w, http.StatusServiceUnavailable, "over_capacity", "订阅已满", nil)
-		return
-	}
 	prep := s.Hub.Prepare(r.Context(), after)
 	if prep.Status != 0 {
-		s.writeStreamStatus(w, prep)
+		s.writeStreamStatus(w, r, prep)
 		return
 	}
 	sub, high, replay := prep.Sub, prep.High, prep.Replay
@@ -116,16 +113,18 @@ func (s *Server) writeFrame(write func([]byte) error, conn *websocket.Conn, sub 
 	return true
 }
 
-func (s *Server) writeStreamStatus(w http.ResponseWriter, prep stream.PrepareResult) {
-	switch prep.Status {
-	case http.StatusGone:
+func (s *Server) writeStreamStatus(w http.ResponseWriter, r *http.Request, prep stream.PrepareResult) {
+	switch {
+	case errors.Is(prep.Err, stream.ErrOverCapacity):
+		writeError(w, http.StatusServiceUnavailable, "over_capacity", "订阅已满", nil)
+	case prep.Status == http.StatusGone:
 		writeError(w, http.StatusGone, "cursor_expired", "游标早于可查询范围", map[string]string{"first_retained_seq": num(prep.Retained)})
-	case http.StatusConflict:
+	case prep.Status == http.StatusConflict:
 		writeError(w, http.StatusConflict, "replay_too_large", "续订缺口超过 1024，请先查询历史", nil)
-	case http.StatusBadRequest:
+	case prep.Status == http.StatusBadRequest:
 		writeError(w, http.StatusBadRequest, "bad_cursor", "after_seq 晚于已提交序号", nil)
 	default:
-		s.failDB(w, prep.Err)
+		s.failDB(w, r, prep.Err)
 	}
 }
 

@@ -42,7 +42,7 @@ if docker network create "$NET" >/dev/null 2>&1; then
     else
       bad "容器间网络" "不通；高度怀疑 iptables-legacy 坑（见第 3 项与 PLAN）"
     fi
-    docker rm -f "vf-pf-pg-$$" >/dev/null 2>&1
+    docker rm -f -v "vf-pf-pg-$$" >/dev/null 2>&1  # -v：镜像声明的数据卷是匿名的，不带会每跑漏一个
   else
     bad "容器间网络" "探针容器启动失败"
   fi
@@ -57,8 +57,12 @@ DF=$(df -Pm /var/tmp 2>/dev/null | awk 'NR==2{print $4}')
 [ -n "$DF" ] && [ "$DF" -gt 4096 ] && ok "磁盘" "/var/tmp 剩余 ${DF}MB（>4GB）" || info "磁盘" "剩余 ${DF:-?}MB，压测与长期运行建议 >4GB（bars_1m 见 README 容量参考）"
 
 # 6 命名卷
-for v in voyage-feed_db-data voyage-feed_test-db-data market-simulator-scale_db-data market-simulator-full_db-data; do
-  docker volume inspect "$v" >/dev/null 2>&1 && info "卷 $v" "存在（按 PLAN 数据卷现状核对基线）" || info "卷 $v" "不存在（新基线将创建）"
+# 旧基线（random-v1）只作回滚保留；新基线（random-v2）是 compose 默认项目在用的卷。
+for v in voyage-feed-v2_db-data voyage-feed-v2_test-db-data market-simulator-full-v2_db-data market-simulator-scale-v2_db-data; do
+  docker volume inspect "$v" >/dev/null 2>&1 && info "卷 $v" "存在（新基线，按 PLAN 数据卷现状核对）" || info "卷 $v" "不存在（首次 up 时创建）"
+done
+for v in voyage-feed_db-data voyage-feed_test-db-data market-simulator-full_db-data market-simulator-scale_db-data; do
+  docker volume inspect "$v" >/dev/null 2>&1 && info "卷 $v" "存在（旧基线，回滚用，不要删）" || info "卷 $v" "不存在"
 done
 ANON=$(docker volume ls -q | grep -cvE '^(voyage-feed|market-simulator)' || true)
 [ "${ANON:-0}" -gt 0 ] && info "匿名卷" "发现 ${ANON} 个非项目卷，清理需单独授权" || ok "匿名卷" 无

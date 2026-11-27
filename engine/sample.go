@@ -7,7 +7,14 @@ import (
 	"strconv"
 )
 
-const ModelVersion = "random-v1"
+// ModelVersion 是新建市场使用的模型版本；ModelV1 是历史市场的冻结版本。
+const ModelVersion = "random-v2"
+const ModelV1 = "random-v1"
+
+// IsSupportedModel 报告市场行的模型版本能否被当前代码接续。
+func IsSupportedModel(model string) bool {
+	return model == ModelVersion || model == ModelV1
+}
 
 func SampleUint(model string, seed uint64, instrumentID string, tick int64, purpose string, retry uint64) uint64 {
 	payload := model + "\n" +

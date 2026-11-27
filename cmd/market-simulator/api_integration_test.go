@@ -85,7 +85,14 @@ func TestQueryAndStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitReady(t, svc.URL)
-	after := statusNumber(t, svc.URL, "logical_tick")
+	// 就绪只要求「持有写锁且最近 max(5 秒, 3 × 步间隔) 内提交过」：重新取到写锁到
+	// 恢复后第一次提交之间，就绪已通过而步号还没动（沿用停顿前的提交时间）。
+	// 所以轮询到步号确实越过停顿前的读数，不在就绪后只读一次。
+	after := before
+	for deadline := time.Now().Add(5 * time.Second); after <= before && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+		after = statusNumber(t, svc.URL, "logical_tick")
+	}
 	if after <= before {
 		t.Fatalf("tick %d did not pass %d", after, before)
 	}

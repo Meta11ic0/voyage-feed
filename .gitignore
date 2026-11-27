@@ -15,3 +15,9 @@ coverage.*
 .vscode/
 .claude/
 .cursor/
+
+# README 走查会落在仓库根目录的产物：备份文件、导出的逐笔、下载的 websocat
+/voyage-*.dump
+/events.csv
+/websocat
+

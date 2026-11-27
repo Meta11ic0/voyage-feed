@@ -54,9 +54,13 @@ func DeleteExpiredBatch(ctx context.Context, conn *pgx.Conn, marketID string, re
 	return tag.RowsAffected(), nil
 }
 
-func Maintain(ctx context.Context, conn *pgx.Conn, marketID string, retentionDays int) error {
+// Maintain 逐批清理过期逐笔直到没有过期数据，每一批各自受 batchTimeout 约束：
+// 某一批挂起不会把整次维护钉死，多批积压也不会按总时长被截断。
+func Maintain(ctx context.Context, conn *pgx.Conn, marketID string, retentionDays int, batchTimeout time.Duration) error {
 	for {
-		n, err := DeleteExpiredBatch(ctx, conn, marketID, retentionDays)
+		batchCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+		n, err := DeleteExpiredBatch(batchCtx, conn, marketID, retentionDays)
+		cancel()
 		if err != nil {
 			return err
 		}

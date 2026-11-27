@@ -47,6 +47,10 @@ type StepInput struct {
 }
 
 func GenerateStep(in StepInput) (StepDraft, error) {
+	// 未知版本在入口拒绝：抽样与取整函数把非 v1 一律按 v2 算式处理。
+	if !IsSupportedModel(in.Model) {
+		return StepDraft{}, fmt.Errorf("模型版本 %q 不受支持", in.Model)
+	}
 	if in.MaxMoveBps < 1 {
 		return StepDraft{}, fmt.Errorf("变动幅度必须为正")
 	}
@@ -80,7 +84,7 @@ func oneTrade(in StepInput, item InstrumentView, crossDay bool) (Trade, bool, er
 		return Trade{}, false, err
 	}
 	bps := int(raw) - in.MaxMoveBps
-	price, ok := NextPriceCents(item.EffectivePrice(), bps)
+	price, ok := NextPriceCents(in.Model, item.EffectivePrice(), bps)
 	if !ok {
 		return Trade{}, false, nil
 	}

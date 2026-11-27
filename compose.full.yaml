@@ -1,4 +1,4 @@
-name: market-simulator-full
+name: market-simulator-full-v2
 
 services:
   db:
@@ -9,6 +9,7 @@ services:
       POSTGRES_DB: voyage
     volumes:
       - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U voyage -d voyage"]
       interval: 5s
@@ -17,7 +18,10 @@ services:
       start_period: 20s
 
   market:
-    build: .
+    build:
+      context: .
+      args:
+        GOPROXY: ${VF_BUILD_GOPROXY:-https://goproxy.cn,direct}
     command: ["serve"]
     environment:
       DATABASE_URL: postgres://voyage:${POSTGRES_PASSWORD:-voyage-dev}@db:5432/voyage?sslmode=disable
@@ -39,6 +43,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "/app/market-simulator", "verify", "--base-url", "http://127.0.0.1:8787", "--market", "one-piece-c1198-v2", "--profile", "ready"]
       interval: 5s

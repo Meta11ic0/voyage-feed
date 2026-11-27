@@ -9,6 +9,9 @@ import (
 
 const QueueLimit = 1024
 
+// ErrOverCapacity 表示订阅数已达 MaxClients；对应的 PrepareResult 状态码为 503。
+var ErrOverCapacity = errors.New("订阅已满")
+
 type Message struct {
 	Seq  int64
 	Body []byte
@@ -37,6 +40,8 @@ type Hub struct {
 	subs            map[*Sub]struct{}
 	last            int64
 	started         bool
+	// MaxClients 限制同时在线的订阅数，0 表示不限制；检查与占位在同一临界区。
+	MaxClients int
 }
 
 // PrepareResult 是建连补发的结果：成功时 Status 为 0，Sub 与 Replay 可用；
@@ -77,6 +82,10 @@ func (h *Hub) Last() int64 {
 func (h *Hub) Prepare(ctx context.Context, after int64) PrepareResult {
 	item := &Sub{ch: make(chan Message, QueueLimit), slow: make(chan struct{})}
 	h.mu.Lock()
+	if h.MaxClients > 0 && len(h.subs) >= h.MaxClients {
+		h.mu.Unlock()
+		return PrepareResult{Status: 503, Err: ErrOverCapacity}
+	}
 	h.subs[item] = struct{}{}
 	h.mu.Unlock()
 	fail := func(status int, err error) PrepareResult {
@@ -132,6 +141,9 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
+// prime 在分发循环启动前对齐游标。成功读到水位时，若窗口内已有订阅者，
+// 其回放基线可能早于当前水位：静默跳位会漏发这段已提交事件，统一走
+// resync 断开重连（客户端从最后连续序号续读补齐）；无订阅者直接对齐。
 func (h *Hub) prime(ctx context.Context) {
 	if h.Watermark == nil {
 		return
@@ -140,10 +152,17 @@ func (h *Hub) prime(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	// 判空与置位在同一临界区：期间新注册的订阅者要么先于置位注册（走 resync
+	// 被一并断开重连），要么晚于置位（从 high 之后正常分发），不留跳号窗口。
 	h.mu.Lock()
-	h.last = high
-	h.started = true
+	if len(h.subs) == 0 {
+		h.last = high
+		h.started = true
+		h.mu.Unlock()
+		return
+	}
 	h.mu.Unlock()
+	h.resync(high)
 }
 
 func (h *Hub) flush(ctx context.Context) {

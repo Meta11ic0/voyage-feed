@@ -70,10 +70,19 @@ func TestTargetCapRemainderDropped(t *testing.T) {
 }
 
 func TestSampleDigestAndReplay(t *testing.T) {
-	const want = "bda72c6303143c6e84450616836ec3a7b4442cee81c5f32040d799d64098490c"
+	// v1 向量冻结：锚住历史市场与 S4.3/S4.4 已收口证据的可复现性。
+	const wantV1 = "bda72c6303143c6e84450616836ec3a7b4442cee81c5f32040d799d64098490c"
+	if got := SampleDigest(ModelV1, 7, "codex:chr:1", 0, "initial_price", 0); got != wantV1 {
+		t.Fatalf("v1 digest %s", got)
+	}
+	// v2 向量钉死：防改码不 bump 版本的静默走样；且必须与 v1 不同。
+	const wantV2 = "aaa390b123d9a1f7f47857d3d0e70ece10bd47ff0892d23448cb7e8120c5fa5c"
 	got := SampleDigest(ModelVersion, 7, "codex:chr:1", 0, "initial_price", 0)
-	if got != want {
-		t.Fatalf("digest %s", got)
+	if got != wantV2 {
+		t.Fatalf("v2 digest %s", got)
+	}
+	if got == wantV1 {
+		t.Fatal("v2 digest must differ from v1")
 	}
 	a, err := Uniform(ModelVersion, 7, "codex:chr:1", 0, "initial_price", 1301)
 	if err != nil {
@@ -116,15 +125,36 @@ func TestTradeGateAndPrice(t *testing.T) {
 	if !TradeAccepted(1999, 2000) {
 		t.Fatal("gate below probability should trade")
 	}
-	next, ok := NextPriceCents(2500, 0)
-	if !ok || next != 2500 {
-		t.Fatalf("flat price %d %v", next, ok)
+	for _, model := range []string{ModelV1, ModelVersion} {
+		next, ok := NextPriceCents(model, 2500, 0)
+		if !ok || next != 2500 {
+			t.Fatalf("flat price %s %d %v", model, next, ok)
+		}
+		if _, ok := NextPriceCents(model, 1, -9999); ok {
+			t.Fatalf("sub-cent candidate should be skipped: %s", model)
+		}
+		if _, ok := NextPriceCents(model, 100000000, 20); ok {
+			t.Fatalf("above cap should be skipped: %s", model)
+		}
 	}
-	if _, ok := NextPriceCents(1, -9999); ok {
-		t.Fatal("sub-cent candidate should be skipped")
+	// 版本判别：恰半分与跨半分格点上 v1/v2 的有符号取整不同。
+	if next, _ := NextPriceCents(ModelV1, 2500, 6); next != 2502 {
+		t.Fatalf("v1 up %d", next)
 	}
-	if _, ok := NextPriceCents(100000000, 20); ok {
-		t.Fatal("above cap should be skipped")
+	if next, _ := NextPriceCents(ModelV1, 2500, -6); next != 2499 {
+		t.Fatalf("v1 down %d", next)
+	}
+	if next, _ := NextPriceCents(ModelVersion, 2500, 6); next != 2502 {
+		t.Fatalf("v2 up %d", next)
+	}
+	if next, _ := NextPriceCents(ModelVersion, 2500, -6); next != 2498 {
+		t.Fatalf("v2 down %d", next)
+	}
+	if next, _ := NextPriceCents(ModelVersion, 2500, 2); next != 2500 {
+		t.Fatalf("v2 half-even to even %d", next)
+	}
+	if next, _ := NextPriceCents(ModelVersion, 1250, 4); next != 1250 {
+		t.Fatalf("v2 half-even odd neighbor %d", next)
 	}
 }
 

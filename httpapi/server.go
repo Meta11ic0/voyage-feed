@@ -1,13 +1,17 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
+	"voyage-feed/store"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -17,25 +21,37 @@ import (
 var histBounds = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2}
 
 type Server struct {
-	MarketID   string
-	Interval   time.Duration
-	Pool       *pgxpool.Pool
-	Hub        *stream.Hub
-	MaxClients int
-	Log        *slog.Logger
-	mu         sync.Mutex
-	lockHeld   bool
-	shutting   bool
-	lastCommit time.Time
-	lastSeq    int64
-	lastTick   int64
-	dbErrors   uint64
-	disconnect uint64
-	buckets    [8]uint64
-	inf        uint64
-	sum        float64
-	count      uint64
-	tables     tableByteCache
+	MarketID        string
+	Interval        time.Duration
+	Pool            *pgxpool.Pool
+	Hub             *stream.Hub
+	Log             *slog.Logger
+	mu              sync.Mutex
+	lockHeld        bool
+	shutting        bool
+	lastCommit      time.Time
+	lastSeq         int64
+	lastTick        int64
+	dbErrors        uint64
+	disconnect      uint64
+	buckets         [8]uint64
+	inf             uint64
+	sum             float64
+	count           uint64
+	tables          tableByteCache
+	maintainSuccess atomic.Int64
+	// pingDB 探测数据库是否可用，默认用连接池；测试可以替换。
+	pingDB func(context.Context) error
+}
+
+func (s *Server) probeDB(ctx context.Context) error {
+	if s.pingDB != nil {
+		return s.pingDB(ctx)
+	}
+	if s.Pool == nil {
+		return errors.New("没有配置数据库连接池")
+	}
+	return s.Pool.Ping(ctx)
 }
 
 func (s *Server) Locked() bool {
@@ -173,12 +189,18 @@ func splitMarket(rest string) (string, string, bool) {
 }
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
-	if err := s.Pool.Ping(r.Context()); err != nil {
-		s.NoteDBError()
-		s.log(err)
+	// 先看内存里的就绪状态：数据库停顿时 Ping 会挂住，生成器已失去写锁时
+	// 探测要能直接答 503，不去碰连接池。
+	if !s.ready() {
 		http.Error(w, "unavailable\n", http.StatusServiceUnavailable)
 		return
 	}
+	if err := s.probeDB(r.Context()); err != nil {
+		s.noteDB(r, err)
+		http.Error(w, "unavailable\n", http.StatusServiceUnavailable)
+		return
+	}
+	// Ping 可能耗时：期间失去写锁或停止推进的话，仍应答 503。
 	if !s.ready() {
 		http.Error(w, "unavailable\n", http.StatusServiceUnavailable)
 		return
@@ -187,9 +209,20 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("ok\n"))
 }
 
-func (s *Server) log(err error) {
-	if err != nil && s.Log != nil {
-		s.Log.Error("数据库不可用")
+// NoteMaintainSuccess 记录最近一次保留期清理成功完成的墙钟秒。
+func (s *Server) NoteMaintainSuccess() {
+	s.maintainSuccess.Store(time.Now().Unix())
+}
+
+// noteDB 记录一次数据库错误。请求上下文已结束（客户端取消或断开）时，
+// 错误来自取消而非数据库，不计错误、不打错误日志；错误为空时同样跳过。
+func (s *Server) noteDB(r *http.Request, err error) {
+	if err == nil || r.Context().Err() != nil {
+		return
+	}
+	s.NoteDBError()
+	if s.Log != nil {
+		s.Log.Error("数据库不可用", "err", store.RedactSecrets(err.Error()))
 	}
 }
 

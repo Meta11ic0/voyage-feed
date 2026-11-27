@@ -46,24 +46,18 @@ func (s *Server) head(ctx context.Context, tx pgx.Tx) (marketHead, error) {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if err := s.Pool.Ping(r.Context()); err != nil {
-		s.NoteDBError()
-		s.log(err)
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "数据库不可用", nil)
+		s.failDB(w, r, err)
 		return
 	}
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.NoteDBError()
-		s.log(err)
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "数据库不可用", nil)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
 	head, err := s.head(r.Context(), tx)
 	if err != nil {
-		s.NoteDBError()
-		s.log(err)
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "数据库不可用", nil)
+		s.failDB(w, r, err)
 		return
 	}
 	state := "paused"
@@ -87,7 +81,7 @@ func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
@@ -99,7 +93,7 @@ func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
 		ORDER BY symbol
 		LIMIT $3`, s.MarketID, r.URL.Query().Get("after_symbol"), limit+1)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -109,7 +103,7 @@ func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
 		var chapters, rank *int
 		var price, cap, total, floatShares int64
 		if err := rows.Scan(&id, &symbol, &name, &sector, &role, &chapters, &rank, &price, &cap, &total, &floatShares); err != nil {
-			s.failDB(w, err)
+			s.failDB(w, r, err)
 			return
 		}
 		items = append(items, map[string]any{
@@ -121,7 +115,7 @@ func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err := rows.Err(); err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	var next *string
@@ -136,13 +130,13 @@ func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
 func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
 	head, err := s.head(r.Context(), tx)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	symbol := r.URL.Query().Get("symbol")
@@ -155,7 +149,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		WHERE i.market_id = $1 AND ($2 = '' OR i.symbol = $2) AND ($3 = '' OR i.sector = $3)
 		ORDER BY i.symbol`, s.MarketID, symbol, sector)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -163,13 +157,13 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		item, err := scanQuote(rows)
 		if err != nil {
-			s.failDB(w, err)
+			s.failDB(w, r, err)
 			return
 		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	if symbol != "" && len(items) == 0 {
@@ -234,13 +228,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
 	head, err := s.head(r.Context(), tx)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	if after < head.Retained-1 {
@@ -262,7 +256,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.readEvents(r.Context(), tx, after, until, limit+1)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	hasMore := len(items) > limit
@@ -299,13 +293,13 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
 	head, err := s.head(r.Context(), tx)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	to := head.EventTime.Add(time.Second)
@@ -345,7 +339,7 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 		WHERE market_id = $1 AND instrument_id = $2 AND bucket_start >= $3 AND bucket_start < $4
 		ORDER BY bucket_start`, s.MarketID, instrument, from.Add(-24*time.Hour), upper)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -353,13 +347,13 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var item minutePoint
 		if err := rows.Scan(&item.Start, &item.Open, &item.High, &item.Low, &item.Close, &item.Volume, &item.Turnover, &item.Count); err != nil {
-			s.failDB(w, err)
+			s.failDB(w, r, err)
 			return
 		}
 		points = append(points, item)
 	}
 	if err := rows.Err(); err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	bars := aggregateBars(interval, points, head.EventTime)
@@ -384,13 +378,13 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 func (s *Server) sectors(w http.ResponseWriter, r *http.Request) {
 	tx, err := s.begin(r.Context())
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer tx.Rollback(r.Context())
 	head, err := s.head(r.Context(), tx)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	rows, err := tx.Query(r.Context(), `
@@ -399,7 +393,7 @@ func (s *Server) sectors(w http.ResponseWriter, r *http.Request) {
 		JOIN instrument_states s USING (market_id, instrument_id)
 		WHERE i.market_id = $1`, s.MarketID)
 	if err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -410,7 +404,7 @@ func (s *Server) sectors(w http.ResponseWriter, r *http.Request) {
 		var initial, prev, volume, shares int64
 		var last *int64
 		if err := rows.Scan(&sector, &initial, &prev, &last, &volume, &shares); err != nil {
-			s.failDB(w, err)
+			s.failDB(w, r, err)
 			return
 		}
 		effective := initial
@@ -425,7 +419,7 @@ func (s *Server) sectors(w http.ResponseWriter, r *http.Request) {
 		addCap(item, market, effective, prev, shares, volume)
 	}
 	if err := rows.Err(); err != nil {
-		s.failDB(w, err)
+		s.failDB(w, r, err)
 		return
 	}
 	names := make([]string, 0, len(groups))
@@ -566,9 +560,9 @@ func (s *Server) Watermark(ctx context.Context) (int64, int64, error) {
 	return high, retained, err
 }
 
-func (s *Server) failDB(w http.ResponseWriter, err error) {
-	s.NoteDBError()
-	s.log(err)
+// failDB 记录并回应数据库错误；请求已结束的错误只回应、不记录。
+func (s *Server) failDB(w http.ResponseWriter, r *http.Request, err error) {
+	s.noteDB(r, err)
 	writeError(w, http.StatusServiceUnavailable, "unavailable", "数据库不可用", nil)
 }
 

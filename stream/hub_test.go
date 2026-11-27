@@ -3,6 +3,8 @@ package stream
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -319,5 +321,158 @@ func TestPrepareSnapshotStatuses(t *testing.T) {
 	unavailable := hub.Prepare(ctx, 0)
 	if unavailable.Status != 503 || unavailable.Err == nil {
 		t.Fatalf("期望 503 带错误，得到 %d/%v", unavailable.Status, unavailable.Err)
+	}
+}
+
+// S4.6-C 判别用例：订阅者在 prime 读水位期间到达（启动窗口），建连时水位 100、
+// 补发为空；prime 读到 105 时必须断开它——静默跳位会漏发 101-105。重连补发
+// 恰为 101-105，下一条实时事件 106 直达，前后拼起来连续。旧实现（prime 仅设
+// last）下订阅者不被断开，必挂。
+func TestPrimeSuccessKicksStaleBaselineSubscribers(t *testing.T) {
+	hub := NewHub()
+	water := int64(100)
+	priming := true
+	var stale *Sub
+	hub.PrepareSnapshot = func(ctx context.Context, after int64, limit int) (int64, int64, []Message, error) {
+		return water, 1, seqMsgs(after+1, water), nil
+	}
+	hub.Watermark = func(ctx context.Context) (int64, int64, error) {
+		if !priming {
+			return water, 1, nil
+		}
+		priming = false
+		// prime 读水位期间到达的首个订阅者：此刻水位仍是 100，补发为空。
+		prep := hub.Prepare(ctx, 100)
+		if prep.Status != 0 || len(prep.Replay) != 0 {
+			t.Fatalf("启动窗口内 Prepare 异常：%+v", prep)
+		}
+		stale = prep.Sub
+		water = 105
+		return water, 1, nil
+	}
+	hub.Fetch = func(ctx context.Context, after, until int64, limit int) ([]Message, error) {
+		if after != 105 || until != 106 {
+			t.Fatalf("Fetch after=%d until=%d，期望 105 与 106", after, until)
+		}
+		return seqMsgs(after+1, until), nil
+	}
+	hub.prime(context.Background())
+	expectSlowClosed(t, stale)
+	if got := hub.Last(); got != 105 {
+		t.Fatalf("last=%d，期望 105", got)
+	}
+	if hub.Clients() != 0 {
+		t.Fatalf("订阅应全部断开，剩余 %d", hub.Clients())
+	}
+	if got := drain(t, stale); len(got) != 0 {
+		t.Fatalf("被断开的订阅不应再收到事件，收到 %d 条", len(got))
+	}
+	// 重连：从最后连续序号 100 续订，补发恰为 101-105。
+	again := hub.Prepare(context.Background(), 100)
+	if again.Status != 0 {
+		t.Fatalf("重连 Prepare 失败：%d", again.Status)
+	}
+	contiguous(t, again.Replay, 101, 105)
+	// 下一条实时事件 106 直达，且只新收到这一条。
+	water = 106
+	hub.flush(context.Background())
+	expectNoSlow(t, again.Sub)
+	live := drain(t, again.Sub)
+	contiguous(t, live, 106, 106)
+	contiguous(t, append(append([]Message{}, again.Replay...), live...), 101, 106)
+}
+
+// 对照：无订阅者时 prime 成功仅对齐；对齐之后才到达、基线不低于 prime 水位的
+// 订阅者不会被断开，下一条实时事件 106 直达。
+func TestPrimeKeepsLateSubscriberAtWatermark(t *testing.T) {
+	hub := NewHub()
+	water := int64(105)
+	hub.Watermark = func(ctx context.Context) (int64, int64, error) { return water, 1, nil }
+	hub.PrepareSnapshot = func(ctx context.Context, after int64, limit int) (int64, int64, []Message, error) {
+		return water, 1, seqMsgs(after+1, water), nil
+	}
+	hub.Fetch = func(ctx context.Context, after, until int64, limit int) ([]Message, error) {
+		if after != 105 {
+			t.Fatalf("Fetch after=%d，期望 105", after)
+		}
+		return seqMsgs(after+1, until), nil
+	}
+	hub.prime(context.Background())
+	if got := hub.Last(); got != 105 {
+		t.Fatalf("idle prime last=%d，期望 105", got)
+	}
+	prep := hub.Prepare(context.Background(), 105)
+	if prep.Status != 0 || len(prep.Replay) != 0 {
+		t.Fatalf("Prepare 异常：%+v", prep)
+	}
+	water = 106
+	hub.flush(context.Background())
+	expectNoSlow(t, prep.Sub)
+	contiguous(t, drain(t, prep.Sub), 106, 106)
+}
+
+// S4.6-C 连接数检查与占位原子化：并发建连时成功数恰为上限，其余返回 503；
+// 失败的 Prepare 不占名额，Release 后名额归还。旧实现先数后占，并发下会超限。
+func TestPrepareCapacityAtomic(t *testing.T) {
+	hub := NewHub()
+	hub.MaxClients = 64
+	hub.PrepareSnapshot = func(ctx context.Context, after int64, limit int) (int64, int64, []Message, error) {
+		return 10, 1, nil, nil
+	}
+	const attempters = 300
+	var wg sync.WaitGroup
+	var ok, full atomic.Int64
+	subs := make(chan *Sub, attempters)
+	start := make(chan struct{})
+	for i := 0; i < attempters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			prep := hub.Prepare(context.Background(), 5)
+			switch prep.Status {
+			case 0:
+				ok.Add(1)
+				subs <- prep.Sub
+			case 503:
+				if !errors.Is(prep.Err, ErrOverCapacity) {
+					t.Errorf("超限错误应为 ErrOverCapacity，得到 %v", prep.Err)
+				}
+				full.Add(1)
+			default:
+				t.Errorf("意外状态 %d", prep.Status)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(subs)
+	if ok.Load() != 64 || full.Load() != attempters-64 {
+		t.Fatalf("成功 %d 超限 %d，期望 64 与 %d", ok.Load(), full.Load(), attempters-64)
+	}
+	if hub.Clients() != 64 {
+		t.Fatalf("在线 %d，期望 64", hub.Clients())
+	}
+	for sub := range subs {
+		hub.Release(sub)
+	}
+	if hub.Clients() != 0 {
+		t.Fatalf("全部释放后在线 %d", hub.Clients())
+	}
+	// 失败的 Prepare 不占名额。
+	hub.MaxClients = 1
+	if bad := hub.Prepare(context.Background(), 999); bad.Status != 400 || hub.Clients() != 0 {
+		t.Fatalf("失败的 Prepare 不应占名额：状态 %d 在线 %d", bad.Status, hub.Clients())
+	}
+	one := hub.Prepare(context.Background(), 5)
+	if one.Status != 0 {
+		t.Fatalf("首个订阅状态 %d", one.Status)
+	}
+	if second := hub.Prepare(context.Background(), 5); second.Status != 503 {
+		t.Fatalf("超限应返回 503，得到 %d", second.Status)
+	}
+	hub.Release(one.Sub)
+	if again := hub.Prepare(context.Background(), 5); again.Status != 0 {
+		t.Fatalf("释放后应可再次订阅，得到 %d", again.Status)
 	}
 }

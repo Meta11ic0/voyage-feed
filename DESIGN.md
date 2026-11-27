@@ -88,7 +88,7 @@ v0.1 只部署行情进程和数据库。进程里可以用不同的 goroutine �
 ### 4.2 每步生成
 
 1. 按稳定的标的 ID 顺序遍历标的。每只标的独立抽取是否成交，示例配置为每秒 2% 的概率。这会产生标的间自然的疏密差异，首版对所有标的使用同一概率。
-2. 对将成交的标的，从对称区间均匀抽取整数基点变化，示例为 `-20…+20 bps`。按 `上一有效价格 × (1 + 变动基点 ÷ 10,000)` 计算候选价，再按最小价位取整；取整规则以模型版本区分，`random-v2` 起对有符号增量采用半分取偶（恰为半分时取偶邻位），保证对称基点区间下取整幅值相等、方向相反，任意价位单步取整增量的期望为零；`random-v1` 沿用正数域就近向上取整（历史市场行为不变）。候选价超出第 10.3 节的正价范围时，这一步不生成该标的成交。舍入后价格没变时，仍可生成一笔平价成交。
+2. 对将成交的标的，从对称区间均匀抽取整数基点变化，示例为 `-20…+20 bps`。按 `上一有效价格 × (1 + 变动基点 ÷ 10,000)` 计算候选价，再按最小价位取整；取整规则以模型版本区分，`random-v2` 起对有符号增量采用半分取偶（恰为半分时取偶邻位），保证对称基点区间下取整幅值相等、方向相反；在正负候选都落在价格范围内的前提下，单步取整增量的期望为零（触及价格边界而跳过的一侧不参与）；`random-v1` 沿用正数域就近向上取整（历史市场行为不变）。候选价超出第 10.3 节的正价范围时，这一步不生成该标的成交。舍入后价格没变时，仍可生成一笔平价成交。
 3. 成交数量独立抽样，示例为随机 1–10 手，每手 100 股。逐笔事件记录成交价格、股数和模拟时间。没有成交的标的继续沿用有效价格，成交量和成交额保持原值。
 4. 每次抽样由 `市场种子 + 模型版本 + 标的 ID + 逻辑步 + 抽样用途` 确定。三个用途分别为成交、变价与数量。固定版本和种子可以重现行情，同一逻辑步因故障重做时抽样一致。
 
@@ -154,7 +154,7 @@ REST 路径以 `/v1/markets/{market_id}` 为前缀。时间按模拟事件时间
 - **防止重复生成**。引擎用同一条专用数据库连接持有市场的 PostgreSQL 会话级互斥锁并提交行情写入。连接失效即停止推进。每次写入检查数据库中的逻辑步和本次预期的前一步一致。启动第二个实例时，拿不到锁就不接管行情。
 - **提交前故障**。未提交的一步由数据库回滚。进程按最近已提交位置恢复，使用原种子重算下一步。
 - **提交后故障**。已提交成交、快照和 K 线保留。连接重新订阅时从数据库补齐，即使进程在提交后、推送前退出，也能取回对应事件。
-- **数据库不可用**。暂停时钟，状态和就绪探针报告不可用。恢复连接、取得写入锁并确认数据库位置后续跑。备份保留市场配置、原始事件、派生行情和逻辑时钟。恢复早期备份需发布新的市场 ID，避免旧客户端把重用的事件序号当成已读数据。
+- **数据库不可用**。暂停时钟，状态和就绪探针报告不可用。恢复连接、取得写入锁并确认数据库位置后续跑。各路径都有时限：单步事务 10 秒、取锁链路 5 秒、重连拨号 5 秒、取维护连接 5 秒、解锁 2 秒、每批清理 30 秒。在途事务超时后连接状态不确定，立即断开该连接，写锁随连接断开释放，再重新取锁。断开只在连接确实传到数据库时生效；网络黑洞下写锁要等 PostgreSQL 回收旧会话（默认约 2 小时，`client_connection_check_interval` 为 0），期间重连会报同市场已经启动并退出，由容器重启。备份保留市场配置、原始事件、派生行情和逻辑时钟。恢复早期备份需发布新的市场 ID，避免旧客户端把重用的事件序号当成已读数据。
 
 ### 7.2 容量和监控
 
@@ -206,7 +206,7 @@ REST 路径以 `/v1/markets/{market_id}` 为前缀。时间按模拟事件时间
 | `EVENT_RETENTION_DAYS` | `7`，整数 1–30。按模拟时间滚动计算，K 线首版长期保留 |
 | `MAX_STREAM_CLIENTS` | `64`，整数 1–512。超过连接上限时返回 503 |
 
-启动前通过独立迁移锁串行应用 SQL，每个迁移文件在一笔事务中执行并登记版本。应用运行连接及迁移用户使用参数化 SQL。已有市场的标的文件 SHA-256、种子、模型版本、成交概率、变动幅度、初始预算必须与库中保存值一致，冲突时启动失败并打印创建新市场的做法。现有实例仅允许修改监听、步间隔、保留期和客户端上限。多个市场可共享数据库，但每个进程只服务其配置的市场。
+启动前通过独立迁移锁串行应用 SQL，每个迁移文件在一笔事务中执行并登记版本。应用运行连接及迁移用户使用参数化 SQL。已有市场的标的文件 SHA-256、种子、成交概率、变动幅度、初始预算必须与库中保存值一致，冲突时启动失败并打印创建新市场的做法。模型版本按库中保存值分派（`random-v1`、`random-v2` 各用各的规则），不要求等于程序的当前版本；库里出现本程序不认识的版本时启动立即失败并说明原因，不重试。这些配置或数据问题一律是永久错误，启动不重试；数据库明确拒绝（认证失败、库不存在、约束冲突、权限不足）同样不重试，进程以非零退出码退出并打印原因；只有暂时连不上才重试，等待期间首次失败与之后每 30 秒各记一条日志。现有实例仅允许修改监听、步间隔、保留期和客户端上限。多个市场可共享数据库，但每个进程只服务其配置的市场。
 
 ## 10. 标的数据构建和发布契约
 
@@ -243,8 +243,8 @@ REST 路径以 `/v1/markets/{market_id}` 为前缀。时间按模拟事件时间
 ### 10.3 精确的初始化与随机抽样
 
 - 对章节数 `c`，用 `floor((1 + ln(1 + c)) × 1000000 + 0.5)` 得整数权重；缺失使用 `1000000`。分给每只股票的目标市值是 `floor(总预算分值 × 权重 / 权重总和)`，乘积使用 `math/big.Int` 或数据库 `numeric`，然后按第 3 节计算股数。价格区间沿用第 3 节的示例，下界与上界都包含，换算成整数分后抽取。
-- 版本名 `random-v1`。按 `模型版本、种子十进制、标的 ID、逻辑步十进制、用途、重试编号十进制` 顺序以换行拼接，采用 UTF-8 和 SHA-256。取摘要前八字节作大端无符号整数，每次重试编号从 0 递增。为在 `[0,n)` 上均匀抽样，拒绝小于 `2^64 mod n` 的值，对接受的值取模；实现用 `uint64(0)-n` 的回绕计算余数。不同用途分别为 `initial_price`、`trade_gate`、`move_bps`、`quantity_lots`。初始价逻辑步固定为 0。
-- `trade_gate` 在 `[0,10000)` 抽样，严格小于成交概率时继续。`move_bps` 在 `[0,2M+1)` 抽样后减 `M`。数量用 `1 + rand(10)` 手，每手 100 股。价格取整按市场行的 `model_version` 分派。`random-v2` 起，价格增量 Δ 对 `上一价分值 × 基点 ÷ 10000` 按「最近分位、恰半分时取偶邻位」取整（整数实现：q、r 为 `上一价分值 × 基点` 对 10000 的截断商与余，`|r| = 5000` 时在两邻位中取偶数者，`2|r| > 10000` 远离零进一，否则取 q；`下一价 = 上一价分值 + Δ`），因对称基点区间下 ±b 的平局点取整幅值相等、方向相反，任意价位恒有 E[Δ]≡0，无系统性漂移；残余效应仅为平局落点偏向偶数分价位的奇偶纹理，对收益率分布一阶无影响。`random-v1` 市场沿用整数算式 `(上一价分值 × (10000 + 基点) + 5000) / 10000`，正数整数除法取整，以保旧市场重放链；未知版本明确拒绝。候选低于 1 分或高于 `100000000` 分时跳过该笔。价格、数量和单标的日内金额在配置上限内用 `int64`，超范围报错并回滚当步。板块和市场总额用数据库 `numeric` 或应用大整数。
+- 版本串（`random-v1` 或 `random-v2`）进入哈希载荷。按 `模型版本、种子十进制、标的 ID、逻辑步十进制、用途、重试编号十进制` 顺序以换行拼接，采用 UTF-8 和 SHA-256。取摘要前八字节作大端无符号整数，每次重试编号从 0 递增。为在 `[0,n)` 上均匀抽样，拒绝小于 `2^64 mod n` 的值，对接受的值取模；实现用 `uint64(0)-n` 的回绕计算余数。不同用途分别为 `initial_price`、`trade_gate`、`move_bps`、`quantity_lots`。初始价逻辑步固定为 0。
+- `trade_gate` 在 `[0,10000)` 抽样，严格小于成交概率时继续。`move_bps` 在 `[0,2M+1)` 抽样后减 `M`。数量用 `1 + rand(10)` 手，每手 100 股。价格取整按市场行的 `model_version` 分派。`random-v2` 起，价格增量 Δ 对 `上一价分值 × 基点 ÷ 10000` 按「最近分位、恰半分时取偶邻位」取整（整数实现：q、r 为 `上一价分值 × 基点` 对 10000 的截断商与余，`|r| = 5000` 时在两邻位中取偶数者，`2|r| > 10000` 远离零进一，否则取 q；`下一价 = 上一价分值 + Δ`），因对称基点区间下 ±b 的平局点取整幅值相等、方向相反，在正负候选都能被接受（均未超出价格范围）时 E[Δ]≡0，无系统性漂移；残余效应仅为平局落点偏向偶数分价位的奇偶纹理，对收益率分布一阶无影响。`random-v1` 市场沿用整数算式 `(上一价分值 × (10000 + 基点) + 5000) / 10000`，正数整数除法取整，以保旧市场重放链。两个版本的抽样流因此不同，同一配置下逐笔不会一致。版本串只接受这两个值，其他值在发布层和生成层都被拒绝。候选低于 1 分或高于 `100000000` 分时跳过该笔。价格、数量和单标的日内金额在配置上限内用 `int64`，超范围报错并回滚当步。板块和市场总额用数据库 `numeric` 或应用大整数。
 - 市场创建时 `logical_tick=0`、`last_event_seq=0`。首次推进为步 1，模拟时间为 `clock_origin + logical_tick 秒`。每日按 UTC+08:00 切分，开跑当天直接进入连续交易。零成交时只推进时钟。跨日用一条 `session` 事件表示进入新日，其序号早于同一逻辑步的成交。
 
 ## 11. 持久化与进程内协作契约
@@ -264,12 +264,12 @@ REST 路径以 `/v1/markets/{market_id}` 为前缀。时间按模拟事件时间
 ### 11.2 写入、发布和维护
 
 1. 新市场发布在一笔事务中写入市场行和全部标的及初始状态。已存在时核对配置和数据指纹。发布幂等，失败整笔回滚。
-2. 生成器建立专用连接，调用 `pg_try_advisory_lock(writer_lock_key)`。冲突时退出并报告同市场已经启动。重连时重新抢锁。锁、读取进度及后续写入在同一连接上。迁移用 PostgreSQL 的独立双整数锁键命名空间，避免和市场锁冲突。[PostgreSQL 锁](https://www.postgresql.org/docs/17/explicit-locking.html)
+2. 生成器建立专用连接，调用 `pg_try_advisory_lock(writer_lock_key)`。冲突时退出并报告同市场已经启动，同时提示两种成因：另一个进程在写同一市场，或本进程上一条连接尚未被数据库回收。重连时重新抢锁。锁、读取进度及后续写入在同一连接上。迁移用 PostgreSQL 的独立双整数锁键命名空间，避免和市场锁冲突。[PostgreSQL 锁](https://www.postgresql.org/docs/17/explicit-locking.html)
 3. 生成事务先锁市场行并读取前一步和最高序号。需要跨日时先保存昨收并重置当日 OHLC、量额，再插一条跨日事件。同一步成交按 `instrument_id` 升序分配连续序号。每个成交插入事件，同事务内更新标的快照和分钟 K 线。分钟 K 线更新时保留开盘，刷新收盘，更新最高最低并累加量、额、成交笔数。最终原子更新市场时钟及最高序号。
-4. 未确认提交结果时停止继续写。释放故障连接，恢复独占锁后，以数据库持久化的 tick 和 seq 判定下一步。失败按 250 毫秒、500 毫秒、1 秒、2 秒递增重试，最大 5 秒。数据库不可达时状态接口返回 503，就绪失败，进程继续尝试恢复。恢复后由正常循环自动续跑。
+4. 未确认提交结果时停止继续写。释放故障连接，恢复独占锁后，以数据库持久化的 tick 和 seq 判定下一步。失败按 250 毫秒、500 毫秒、1 秒、2 秒递增重试，最大 5 秒。数据库不可达时状态接口返回 503，就绪失败，进程继续尝试恢复。生成循环里的数据库错误每次都计数；日志按原因去重，同一条原因只在首次与之后每 30 秒各记一条，原因变了立即再记一条；重新取得写锁后记一条恢复日志。锁状态不确定或解锁失败的连接一律断开，生成器退出时关闭自己持有的连接（含重连后重新取到的那条）。恢复后由正常循环自动续跑。日志里的连接串口令与关键字式口令一律脱敏。
 5. 提交成功后向大小为 1 的内存通知通道发非阻塞通知。分发器保持自己的最后读取序号，每次按序最多读取 1000 条并持续追到当前高水位。额外每 250 毫秒检查一次数据库。启动时以当前数据库高水位作为分发起点，历史交给 REST 或 WebSocket 建连补发。每条订阅队列最多容纳 1024 条，满时断开该订阅。分发器送入队列与注册订阅在同一互斥锁下串行，持锁期间不做网络写入或数据库查询。
-6. 每推进 60 个逻辑步触发一次保留期维护，维护在运行进程内异步执行，同一市场最多一个清理任务。每次按 seq 从最旧记录起删除不超过 5000 条，连续处理到本轮无过期记录。删除与前移 `first_retained_seq` 同事务提交，水位等于剩余最早序号，无剩余时为 `last_event_seq + 1`。只允许按前缀删除，保留窗口允许短暂延迟，维护失败记录后等下次触发。
-7. 优雅退出先停止生成新的逻辑步，最多等待 10 秒完成待提交事务。关闭 WebSocket 和 HTTP 监听，取消后台循环并关闭数据库连接。非正常退出由 PostgreSQL 回滚未提交事务。通过同一逻辑步是否已经提交来判断是否重算。
+6. 每推进 60 个逻辑步触发一次保留期维护，维护在运行进程内异步执行，同一市场最多一个清理任务。每次按 seq 从最旧记录起删除不超过 5000 条，连续处理到本轮无过期记录。删除与前移 `first_retained_seq` 同事务提交，水位等于剩余最早序号，无剩余时为 `last_event_seq + 1`。只允许按前缀删除，保留窗口允许短暂延迟，维护失败记录后等下次触发。每一批清理各自受 30 秒时限约束，某一批挂起不会把维护任务永久钉住。最近一次维护成功的墙钟秒通过 `/metrics` 的 `market_maintain_last_success_unix` 暴露，尚未成功时为 0。
+7. 优雅退出先停止生成新的逻辑步，最多等待 10 秒完成待提交事务；再关闭 WebSocket 和 HTTP 监听，最多等 2 秒；最后取消后台循环并关闭连接池，最多等 1 秒。三段合计 13 秒，小于容器停止宽限 15 秒（三份 Compose 文件的 `stop_grace_period`）。给连接池关闭设上限是因为数据库停顿期间关闭要等借出的连接归还，驱动的取消流程收尾最长约 15 秒。到时限后在途连接随进程退出一并断开。非正常退出由 PostgreSQL 回滚未提交事务。通过同一逻辑步是否已经提交来判断是否重算。
 
 ## 12. HTTP 与 WebSocket 实现契约
 
@@ -277,19 +277,19 @@ REST 路径以 `/v1/markets/{market_id}` 为前缀。时间按模拟事件时间
 
 | 端点 | 请求和响应 |
 | --- | --- |
-| `GET /healthz` | 进程可回包即 200。 `GET /readyz` 仅在迁移、市场初始化及写入锁就绪且引擎正在推进时返回 200。数据库中断或超过 `max(5 秒, 3 × 步间隔)` 未推进时返回 503 |
-| `GET /metrics` | 输出 Prometheus 文本。至少包括 `market_tick_commit_seconds` 直方图、`market_event_last_committed`、`market_event_last_dispatched`、`market_stream_disconnects_total`、`market_db_errors_total`。直方图秒桶取 `0.01,0.025,0.05,0.1,0.25,0.5,1,2` |
+| `GET /healthz` | 进程可回包即 200。 `GET /readyz` 仅在迁移、市场初始化及写入锁就绪且引擎正在推进时返回 200。超过 `max(5 秒, 3 × 步间隔)` 未推进或写入锁未持有时直接返回 503，这一判断只看进程内状态，不访问数据库；状态就绪时再 Ping 数据库，Ping 失败返回 503，Ping 成功后再判一次就绪状态。数据库停顿期间生成器失去写锁后探测能立即答 503，失去写锁之前探测会挂在 Ping 上直到客户端超时 |
+| `GET /metrics` | 输出 Prometheus 文本。至少包括 `market_tick_commit_seconds` 直方图、`market_event_last_committed`、`market_event_last_dispatched`、`market_stream_disconnects_total`、`market_db_errors_total`、`market_maintain_last_success_unix`。直方图秒桶取 `0.01,0.025,0.05,0.1,0.25,0.5,1,2`。客户端取消的请求不计数据库错误 |
 | `GET /status` | `market_id, dataset_id, model_version, market_date, event_time, server_time, logical_tick, last_event_seq, first_retained_seq, state`。状态为 `running` 或 `paused`。时钟暂停但可读数据库时仍可查询历史 |
 | `GET /instruments` | 参数 `after_symbol` 可选，从字典序严格大于该值的位置分页。`limit` 默认 100、最大 1000。返回 `items,next_after_symbol`，最后一页游标为 null。条目使用第 10 节发布字段并附发行数据、参考价和实际初始总市值 |
 | `GET /snapshot` | 可选 `symbol` 或 `sector` 做精确过滤，响应 `market_id, market_date, event_time, as_of_seq, items`。每项返回 `symbol,name,sector,initial_price_cents,prev_close_cents,last_price_cents,last_trade_time,open_cents,high_cents,low_cents,volume,turnover_cents,change_pct`。无成交时展示有效价可用初始价，日内 OHLC 返回 null |
 | `GET /events` | `after_seq` 默认 `0`，返回其后事件。`until_seq` 默认当前高水位，显式上界取请求值和高水位的较小者，晚于已提交序号返回 400；`after_seq` 晚于高水位时返回空页。`limit` 默认 1000、最大 5000。响应 `items,until_seq,next_after_seq,has_more`，客户端翻页沿用返回的上界。`has_more` 只表示固定查询窗口内还有下一页，不构成追平信号；`has_more=false` 时新提交的事件对本窗口不可见，追平以再次请求或水位为准。当前保留最早序号之前的游标返回 410，正好等于 `first_retained_seq - 1` 可读 |
 | `GET /bars` | 参数 `symbol` 必填，周期只接收 `1m,5m,1d`，默认 `1m`。`to` 默认当前模拟时间后一秒，`from` 默认 `to - 24 小时`。范围最长 30 天，按 K 线起始时间过滤，最多 2000 根，超限返回 400 并提示缩窄范围。用已提交时间作水位，未来的 `to` 不会生成未来数据。返回 `items`，每个元素含 `start_time,end_time,open_cents,high_cents,low_cents,close_cents,volume,turnover_cents,trade_count,complete`。`complete=false` 的 bar 属未完周期，后续请求可能改写其全部字段，消费者不得缓存为最终值；`complete=true` 后不变。首版失效手段为轮询；`event_time` 随序号单调不降，任一业务事件 `event_time` 不早于周期结束即该周期定版，消费者可据此自行推导封版 |
 | `GET /sectors` | 响应 `as_of_seq, items, market`。板块条目含 `sector,float_cap_cents,change_pct,up,down,flat,no_trades`，`market` 用同一公式计算全市场。按板块名称排序。无当日成交的标的计入 `no_trades` |
-| `WebSocket /v1/stream` | URL 必填 `market_id` 与 `after_seq`。市场和游标在升级连接前验证，晚于已提交序号返回 400。只发全市场事件。连接每 5 秒发 JSON 心跳，发送超时为 3 秒，WebSocket ping 每 15 秒、pong 超时 5 秒。连接保持只读，拒收客户端业务消息。默认拒绝跨域 Origin（依赖 websocket 库默认行为），放开 OriginPatterns 视为协议变更需评审 |
+| `WebSocket /v1/stream` | URL 必填 `market_id` 与 `after_seq`。市场和游标在升级连接前验证，晚于已提交序号返回 400。只发全市场事件。连接每 5 秒发 JSON 心跳，发送超时为 3 秒，WebSocket ping 每 15 秒、pong 超时 5 秒。连接保持只读，拒收客户端业务消息。默认只接受同源：拒绝跨域 Origin，也拒绝 `Origin: null`（本地文件页面），不带 Origin 的本地程序不受影响；被拒返回 403 且不占连接名额。放开 OriginPatterns 视为协议变更需评审 |
 
 接口错误统一为 `{"error":{"code":"cursor_expired","message":"游标早于可查询范围","details":{"first_retained_seq":"1200"}}}` 结构。400 用于格式、范围或未来游标，404 用于未知市场或标的，409 用于实时续订积压超过 1024 条并引导客户端先走历史接口，410 用于保留期缺口，503 用于数据库或订阅容量不可用。统一 JSON `Content-Type`，错误中不回显原始数据库连接信息。只支持同源浏览器连接及本地程序访问。
 
-三种时间的分工：`event_time` 为模拟世界事件时间（整秒，随 `logical_tick` 单调）；`generated_at` 为服务端提交时刻（墙钟，毫秒小数）；`server_time` 为心跳与状态帧的墙钟，与 `generated_at` 同源。链路延迟与滞后统计一律以 `generated_at` 为准，`event_time` 与 `generated_at` 之差是模拟时间膨胀的产物，禁止当作延迟；心跳的 `last_event_seq` 是提交水位，可领先订阅端实收，仅作高水位提示，不表示推送进度。
+三种时间的分工：`event_time` 为模拟世界事件时间（整秒，随 `logical_tick` 单调）；`generated_at` 为服务端提交时刻（墙钟，毫秒小数）；`server_time` 为心跳与状态帧的墙钟，与 `generated_at` 同源。链路延迟与滞后统计一律以 `generated_at` 为准，`event_time` 与 `generated_at` 之差是模拟时间膨胀的产物，禁止当作延迟；心跳的 `last_event_seq` 是当前进程最近观察到的提交水位（进程启动后首次提交前为 0），可领先订阅端实收，仅作高水位提示，不表示推送进度，只用于判活。
 
 WebSocket 升级前先在分发器注册连接并开始缓存，在读事务中获取高水位 `H`，按序读齐 `(after_seq,H]`，并确认尾段未超上限。升级后第一帧 `{"type":"subscribed","market_id":"one-piece-dev","replay_until_seq":"1212"}`，然后依次发送历史和缓冲流，丢弃所有序号小于等于 H 的缓冲事件。客户端每次只以最后连续消费的业务序号续订。心跳不分配事件序号，含已提交的 `last_event_seq, logical_tick, server_time`。发送队列溢出使用关闭码 1013，客户端走历史补齐后重连。发现正在使用的分发序号已经低于保留边界时，断开其订阅并重置分发游标，客户端重新拉快照。
 
@@ -303,7 +303,7 @@ WebSocket 升级前先在分发器注册连接并开始缓存，在读事务中�
 4. 运行容器测试。`Dockerfile` 提供 `test` 构建阶段执行 `go vet ./...` 和 `go test -race ./...`。Compose 增设只在 profile `test` 启动的测试运行器，使用独立测试数据库，执行集成测试。`verify` 可在运行镜像中从 HTTP 及 WebSocket 验证真实部署。
 5. 构建正式标的发布文件并运行全量验收。合成压力数据用于验证规模与分发，正式数据报告用于确认角色覆盖和资料来源，两项都要写入实施结果。质量门槛为可核验的命令输出和失败说明。任何必验项失败须定位并修复后重跑，数据源不可获取时按第 10.2 节记录发布缺口。
 
-同时交付独立的 `compose.scale.yaml`。压力市场固定为 `one-piece-scale`，Compose 项目名固定为 `market-simulator-scale`，宿主端口用 8788，仍只绑定回环地址。合成数据由构建过程生成，规模固定为 1,500 个标的。正式数据使用独立的 `compose.full.yaml`，项目名固定为 `market-simulator-full`，市场为 `one-piece-c1198-v2`，回环端口 8789。把 `./data/release/one-piece.json` 只读挂载为 `/app/data/one-piece.json` 并指定 `DATASET_PATH`。正式和压力市场都使用默认 2% 成交概率。测试命令仅操作各自的卷。
+同时交付独立的 `compose.scale.yaml`。压力市场固定为 `one-piece-scale`，Compose 项目名固定为 `market-simulator-scale-v2`，宿主端口用 8788，仍只绑定回环地址。合成数据由构建过程生成，规模固定为 1,500 个标的。正式数据使用独立的 `compose.full.yaml`，项目名固定为 `market-simulator-full-v2`，市场为 `one-piece-c1198-v2`，回环端口 8789。开发环境项目名为 `voyage-feed-v2`。带 `-v2` 的项目名对应 `random-v2` 基线的数据卷；改名前的项目名 `voyage-feed`、`market-simulator-full`、`market-simulator-scale` 对应 `random-v1` 基线的旧卷，原样保留作回滚基线，用 `-p` 显式指定项目名才会在旧卷上启动。把 `./data/release/one-piece.json` 只读挂载为 `/app/data/one-piece.json` 并指定 `DATASET_PATH`。正式和压力市场都使用默认 2% 成交概率。测试命令仅操作各自的卷。
 
 文档中规定将来实现后的本机验收命令。测试从模拟系统目录执行。
 
@@ -314,9 +314,9 @@ docker compose up -d --build --wait
 docker compose exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-dev --profile smoke
 docker compose restart market
 docker compose exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-dev --profile smoke
-docker compose -p market-simulator-scale -f compose.scale.yaml up -d --build --wait
-docker compose -p market-simulator-scale -f compose.scale.yaml exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-scale --profile scale
-docker compose -p market-simulator-scale -f compose.scale.yaml down
+docker compose -f compose.scale.yaml up -d --build --wait
+docker compose -f compose.scale.yaml exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-scale --profile scale
+docker compose -f compose.scale.yaml down
 ~~~
 
 正式来源的构建和部署使用以下命令。发布目录由构建入口创建，`data/overrides.json` 随项目提交。
@@ -324,8 +324,8 @@ docker compose -p market-simulator-scale -f compose.scale.yaml down
 ~~~sh
 go run ./cmd/market-simulator dataset fetch --out-dir data/raw
 go run ./cmd/market-simulator dataset build --characters data/raw/characters.html --appearances data/raw/appearances.csv --rankings data/raw/rankings.html --source-manifest data/raw/sources.json --cutoff-chapter 1198 --overrides data/overrides.json --out data/release/one-piece.json
-docker compose -p market-simulator-full -f compose.full.yaml up -d --build --wait
-docker compose -p market-simulator-full -f compose.full.yaml exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-c1198-v2 --profile smoke
+docker compose -f compose.full.yaml up -d --build --wait
+docker compose -f compose.full.yaml exec -T market /app/market-simulator verify --base-url http://127.0.0.1:8787 --market one-piece-c1198-v2 --profile smoke
 ~~~
 
 | 验收入口 | 机械判定 |

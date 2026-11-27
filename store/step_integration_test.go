@@ -280,7 +280,7 @@ func TestReplayAndRetention(t *testing.T) {
 	}
 	var replayLeft int
 	conn.QueryRow(ctx, `SELECT count(*) FROM market_events WHERE market_id = 'one-piece-step-replay'`).Scan(&replayLeft)
-	if err := Maintain(ctx, conn, "one-piece-step", 1); err != nil {
+	if err := Maintain(ctx, conn, "one-piece-step", 1, DefaultMaintainTimeout); err != nil {
 		t.Fatal(err)
 	}
 	var leftEvents int

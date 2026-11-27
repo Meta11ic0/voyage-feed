@@ -84,7 +84,13 @@ type InstrumentInit struct {
 	SharesFloat       int64
 }
 
+// Initialize 按当前模型版本计算初始价、目标市值与股数；历史版本的初始化
+// 向量经 initialize 以模型版本区分，供冻结与重放核对。
 func Initialize(seed uint64, budget int64, items []InstrumentInput) ([]InstrumentInit, error) {
+	return initialize(ModelVersion, seed, budget, items)
+}
+
+func initialize(model string, seed uint64, budget int64, items []InstrumentInput) ([]InstrumentInit, error) {
 	weights := make([]int64, len(items))
 	for i, item := range items {
 		weights[i] = Weight(item.ChapterCount)
@@ -97,7 +103,7 @@ func Initialize(seed uint64, budget int64, items []InstrumentInput) ([]Instrumen
 	for i, item := range items {
 		lo, hi := PriceBand(item.Rank)
 		n := uint64(hi - lo + 1)
-		offset, err := Uniform(ModelVersion, seed, item.InstrumentID, 0, "initial_price", n)
+		offset, err := Uniform(model, seed, item.InstrumentID, 0, "initial_price", n)
 		if err != nil {
 			return nil, err
 		}

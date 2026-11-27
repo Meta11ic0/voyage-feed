@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"voyage-feed/dataset"
 	"voyage-feed/engine"
@@ -29,16 +32,64 @@ type PublishResult struct {
 	Created bool
 }
 
+// ErrUnsupportedModel 表示库里保存的模型版本本程序不认识。它是永久错误：
+// 调用方不应重试，只能换新的市场 ID。
+var ErrUnsupportedModel = errors.New("市场模型版本不受支持")
+
+// PermanentError 标记重试也不会成功的错误：配置或数据问题，调用方应直接退出。
+// Publish 自己判定的问题一律经 Permanent 包装，调用方不必再靠文案猜。
+type PermanentError struct {
+	Err error
+}
+
+func (e *PermanentError) Error() string { return e.Err.Error() }
+
+func (e *PermanentError) Unwrap() error { return e.Err }
+
+// Permanent 把 err 包装成永久错误；err 为空时返回空。
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &PermanentError{Err: err}
+}
+
+// IsPermanent 判断 err（或其包装链上的错误）是否为永久错误。
+func IsPermanent(err error) bool {
+	var target *PermanentError
+	return errors.As(err, &target)
+}
+
+// Rejected 判断 err 是否为数据库的明确拒绝：完整性约束违反（SQLSTATE 类 23）、
+// 认证失败（类 28）、库不存在（3D000）、权限不足（42501）。不改配置或数据，
+// 重试多少次结果都一样，调用方不应重试。连不上、正在关闭、拿不到锁之类不在此列。
+func Rejected(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return strings.HasPrefix(pgErr.Code, "23") || strings.HasPrefix(pgErr.Code, "28") ||
+		pgErr.Code == "3D000" || pgErr.Code == "42501"
+}
+
+// rejected 写发布数据时数据库的明确拒绝是永久错误：问题在发布文件或库本身。
+func rejected(err error) error {
+	if Rejected(err) {
+		return Permanent(err)
+	}
+	return err
+}
+
 func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishResult, error) {
 	var release dataset.Release
 	if err := json.Unmarshal(cfg.Dataset, &release); err != nil {
-		return PublishResult{}, fmt.Errorf("发布文件无法解析：%w", err)
+		return PublishResult{}, Permanent(fmt.Errorf("发布文件无法解析：%w", err))
 	}
 	if release.SchemaVersion != 1 {
-		return PublishResult{}, fmt.Errorf("不支持的发布版本")
+		return PublishResult{}, Permanent(fmt.Errorf("不支持的发布版本"))
 	}
 	if len(release.Instruments) == 0 {
-		return PublishResult{}, fmt.Errorf("发布文件没有标的")
+		return PublishResult{}, Permanent(fmt.Errorf("发布文件没有标的"))
 	}
 	sum := sha256.Sum256(cfg.Dataset)
 	fingerprint := hex.EncodeToString(sum[:])
@@ -53,7 +104,7 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 	}
 	inits, err := engine.Initialize(cfg.Seed, cfg.CapBudgetCents, inputs)
 	if err != nil {
-		return PublishResult{}, err
+		return PublishResult{}, Permanent(err)
 	}
 	initByID := map[string]engine.InstrumentInit{}
 	for _, item := range inits {
@@ -91,8 +142,11 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 		return PublishResult{}, err
 	}
 	if existing.found {
-		if !sameConfig(existing.fingerprint, existing.seed, existing.model, existing.prob, existing.move, existing.budget, existing.origin, fingerprint, cfg, origin) {
-			return PublishResult{}, fmt.Errorf("市场配置与已保存值不一致，请创建新的市场 ID")
+		if !engine.IsSupportedModel(existing.model) {
+			return PublishResult{}, Permanent(fmt.Errorf("%w：%s，请创建新的市场 ID", ErrUnsupportedModel, existing.model))
+		}
+		if !sameConfig(existing.fingerprint, existing.seed, existing.prob, existing.move, existing.budget, existing.origin, fingerprint, cfg, origin) {
+			return PublishResult{}, Permanent(fmt.Errorf("市场配置与已保存值不一致，请创建新的市场 ID"))
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return PublishResult{}, err
@@ -108,7 +162,7 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 		cfg.MarketID, fingerprint, release.DatasetID, engine.ModelVersion, strconv.FormatUint(cfg.Seed, 10),
 		cfg.TradeProbabilityBps, cfg.MaxMoveBps, cfg.CapBudgetCents, origin, marketDate,
 	); err != nil {
-		return PublishResult{}, err
+		return PublishResult{}, rejected(err)
 	}
 	for _, item := range release.Instruments {
 		init, ok := initByID[item.InstrumentID]
@@ -123,7 +177,7 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 			cfg.MarketID, item.InstrumentID, item.Symbol, item.Name, item.Sector, item.Role,
 			item.ChapterCount, item.PopularityRank, init.InitialPriceCents, init.TargetCapCents, init.SharesTotal, init.SharesFloat,
 		); err != nil {
-			return PublishResult{}, err
+			return PublishResult{}, rejected(err)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO instrument_states (
@@ -131,7 +185,7 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 			) VALUES ($1,$2,$3,0,0)`,
 			cfg.MarketID, item.InstrumentID, init.InitialPriceCents,
 		); err != nil {
-			return PublishResult{}, err
+			return PublishResult{}, rejected(err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -140,11 +194,10 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 	return PublishResult{Created: true}, nil
 }
 
-func sameConfig(fingerprint, seed, model string, prob, move int, budget int64, origin time.Time, wantFingerprint string, cfg PublishConfig, wantOrigin time.Time) bool {
+func sameConfig(fingerprint, seed string, prob, move int, budget int64, origin time.Time, wantFingerprint string, cfg PublishConfig, wantOrigin time.Time) bool {
 	seedText := stringsTrimNumeric(seed)
 	return fingerprint == wantFingerprint &&
 		seedText == strconv.FormatUint(cfg.Seed, 10) &&
-		model == engine.ModelVersion &&
 		prob == cfg.TradeProbabilityBps &&
 		move == cfg.MaxMoveBps &&
 		budget == cfg.CapBudgetCents &&

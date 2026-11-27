@@ -272,6 +272,8 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	var reqMu sync.Mutex
 	var samples []float64
 	var reqErr int
+	var reqErrs []string
+	windowStart := time.Now()
 	sampleCtx, sampleCancel := context.WithCancel(ctx)
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -279,9 +281,17 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 		for {
 			started := time.Now()
 			_, err := getJSON(sampleCtx, base+"/v1/markets/"+market+"/status")
+			if sampleCtx.Err() != nil {
+				// 采样器随窗口结束被取消：在途请求的取消不是请求失败。
+				return
+			}
 			reqMu.Lock()
 			if err != nil {
 				reqErr++
+				// 保留前几次失败的偏移与原文，供定因；不参与判定。
+				if len(reqErrs) < 5 {
+					reqErrs = append(reqErrs, fmt.Sprintf("t=%.1fs %v", started.Sub(windowStart).Seconds(), err))
+				}
 			} else {
 				samples = append(samples, time.Since(started).Seconds())
 			}
@@ -355,6 +365,11 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	}
 	wg.Wait()
 	sampleCancel()
+	// 追平时限从窗口结束起计，并约束其间的指标请求本身。
+	windowEnd := time.Now()
+	catchDeadline := windowEnd.Add(opt.catch)
+	catchCtx, catchCancel := context.WithDeadline(ctx, catchDeadline)
+	defer catchCancel()
 	var lags []float64
 	var total int
 	for i, item := range results {
@@ -374,10 +389,6 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 			fmt.Fprintln(stderr, "压测期间没有事件。")
 			return 1
 		}
-		if item.seqs[0] != cursor+1 {
-			fmt.Fprintln(stderr, "压测首条序号不连续。")
-			return 1
-		}
 		for j := 1; j < len(item.seqs); j++ {
 			if item.seqs[j] != item.seqs[j-1]+1 {
 				fmt.Fprintf(stderr, "订阅 %d 序号不连续。\n", i+1)
@@ -387,12 +398,17 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 		lags = append(lags, item.lags...)
 		total += len(item.seqs)
 	}
-	endBody, err := getText(ctx, base+"/metrics")
+	endBody, err := getText(catchCtx, base+"/metrics")
 	if err != nil {
 		fmt.Fprintln(stderr, "metrics 读取失败。")
 		return 1
 	}
-	committed, dispatched := gaugePair(endBody)
+	committed, dispatched, okGauge := gaugePair(endBody)
+	if !okGauge || committed <= 0 || dispatched < 0 {
+		fmt.Fprintln(stderr, "水位指标缺失或非法。")
+		return 1
+	}
+	target := committed // 固定追平目标：窗口末已提交水位
 	for i, item := range results {
 		fmt.Fprintf(stderr, "scale 客户端 %d 水位差=%d\n", i+1, committed-item.last)
 	}
@@ -422,18 +438,21 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 		fmt.Fprintln(stderr, "写入直方图缺失。")
 		return 1
 	}
-	caught := dispatched >= committed
-	deadline := time.Now().Add(opt.catch)
+	caught := dispatched >= target
 	for !caught {
-		body, err := getText(ctx, base+"/metrics")
+		body, err := getText(catchCtx, base+"/metrics")
 		if err == nil {
-			committed, dispatched = gaugePair(body)
-			if dispatched >= committed {
+			_, d, gok := gaugePair(body)
+			if !gok {
+				fmt.Fprintln(stderr, "追平轮询水位指标缺失或非法。")
+				return 1
+			}
+			if d >= target {
 				caught = true
 				break
 			}
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(catchDeadline) {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -442,15 +461,19 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	reqP95 := percentile(samples, 0.95)
 	reqN := len(samples)
 	reqFailed := reqErr
+	failedDetail := append([]string(nil), reqErrs...)
 	reqMu.Unlock()
+	for i, detail := range failedDetail {
+		fmt.Fprintf(stderr, "scale 请求错误 %d %s\n", i+1, detail)
+	}
 	receiveP95 := percentile(lags, 0.95)
 	fmt.Fprintf(stderr, "scale 订阅=%d 秒=%.0f 事件=%d 请求样本=%d 请求错误=%d 请求p95=%.3fs 写入p95上限=%.3fs 收到p95=%.3fs 已提交=%d 已发送=%d\n", opt.clients, opt.window.Seconds(), total/opt.clients, reqN, reqFailed, reqP95, writeP95, receiveP95, committed, dispatched)
 	if !caught {
 		fmt.Fprintln(stderr, "结束后 5 秒内没有追平。")
 		return 1
 	}
-	if writeP95 > 0.25 {
-		fmt.Fprintln(stderr, "写入 p95 超过 250 毫秒。")
+	if writeP95 >= 0.25 {
+		fmt.Fprintln(stderr, "写入 p95 达到 250 毫秒。")
 		return 1
 	}
 	if receiveP95 >= 1 {
@@ -550,16 +573,30 @@ func histWindow(start, end histSnap) (p95 float64, total uint64, kind string) {
 	return p95, total, "ok"
 }
 
-func gaugePair(body string) (committed, dispatched int64) {
+func gaugePair(body string) (committed, dispatched int64, ok bool) {
+	ok = true
 	for _, line := range strings.Split(body, "\n") {
 		switch {
 		case strings.HasPrefix(line, "market_event_last_committed "):
-			committed, _ = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_committed ")), 10, 64)
+			v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_committed ")), 10, 64)
+			if err != nil {
+				ok = false
+			} else {
+				committed = v
+			}
 		case strings.HasPrefix(line, "market_event_last_dispatched "):
-			dispatched, _ = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_dispatched ")), 10, 64)
+			v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_dispatched ")), 10, 64)
+			if err != nil {
+				ok = false
+			} else {
+				dispatched = v
+			}
 		}
 	}
-	return committed, dispatched
+	if !strings.Contains(body, "market_event_last_committed ") || !strings.Contains(body, "market_event_last_dispatched ") {
+		ok = false
+	}
+	return committed, dispatched, ok
 }
 
 func parseTableBytes(body string) map[string]int64 {

@@ -32,6 +32,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	if s.Hub != nil {
 		dispatched = s.Hub.Last()
 	}
+	maintainOK := s.maintainSuccess.Load()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, "# TYPE market_tick_commit_seconds histogram\n")
@@ -44,6 +45,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "market_tick_commit_seconds_sum %s\n", strconv.FormatFloat(sum, 'f', -1, 64))
 	fmt.Fprintf(w, "market_tick_commit_seconds_count %d\n", count)
 	fmt.Fprintf(w, "# TYPE market_event_last_committed gauge\nmarket_event_last_committed %d\n", last)
+	// 这一行恒输出，尚未成功过时为 0，抓取方不必区分「缺失」与「未成功」。
+	fmt.Fprintf(w, "# TYPE market_maintain_last_success_unix gauge\nmarket_maintain_last_success_unix %d\n", maintainOK)
 	fmt.Fprintf(w, "# TYPE market_event_last_dispatched gauge\nmarket_event_last_dispatched %d\n", dispatched)
 	fmt.Fprintf(w, "# TYPE market_stream_disconnects_total counter\nmarket_stream_disconnects_total %d\n", disconnects)
 	fmt.Fprintf(w, "# TYPE market_db_errors_total counter\nmarket_db_errors_total %d\n", dbErrors)
