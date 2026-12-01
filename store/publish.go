@@ -25,7 +25,8 @@ type PublishConfig struct {
 	TradeProbabilityBps int
 	MaxMoveBps          int
 	CapBudgetCents      int64
-	ClockOrigin         time.Time
+	ClockOrigin         time.Time        // 零值表示未显式指定：已有市场复用，新市场锁内采样。
+	clockNow            func() time.Time // 测试注入，生产默认time.Now；仅创建新默认市场调用。
 }
 
 type PublishResult struct {
@@ -110,8 +111,6 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 	for _, item := range inits {
 		initByID[item.InstrumentID] = item
 	}
-	origin := cfg.ClockOrigin.UTC().Truncate(time.Second)
-	marketDate := engine.MarketDate(origin)
 
 	tx, err := conn.Begin(ctx)
 	if err != nil {
@@ -141,6 +140,18 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 	} else if err != pgx.ErrNoRows {
 		return PublishResult{}, err
 	}
+	origin := cfg.ClockOrigin.UTC().Truncate(time.Second)
+	if cfg.ClockOrigin.IsZero() {
+		if existing.found {
+			origin = existing.origin.UTC().Truncate(time.Second)
+		} else {
+			now := cfg.clockNow
+			if now == nil {
+				now = time.Now
+			}
+			origin = now().UTC().Truncate(time.Second)
+		}
+	}
 	if existing.found {
 		if !engine.IsSupportedModel(existing.model) {
 			return PublishResult{}, Permanent(fmt.Errorf("%w：%s，请创建新的市场 ID", ErrUnsupportedModel, existing.model))
@@ -153,6 +164,7 @@ func Publish(ctx context.Context, conn *pgx.Conn, cfg PublishConfig) (PublishRes
 		}
 		return PublishResult{Created: false}, nil
 	}
+	marketDate := engine.MarketDate(origin)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO market_instances (
 			market_id, dataset_sha256, dataset_id, model_version, seed,

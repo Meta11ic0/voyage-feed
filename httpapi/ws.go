@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -13,11 +14,32 @@ import (
 	"voyage-feed/stream"
 )
 
+const (
+	wsWriteTimeout        = 3 * time.Second
+	wsDefaultPingInterval = 15 * time.Second
+	wsDefaultPongTimeout  = 5 * time.Second
+)
+
+// 测试可缩短心跳周期；运行中配置保持只读。
+func (s *Server) pingTiming() (time.Duration, time.Duration) {
+	interval, timeout := s.wsPingInterval, s.wsPongTimeout
+	if interval <= 0 {
+		interval = wsDefaultPingInterval
+	}
+	if timeout <= 0 {
+		timeout = wsDefaultPongTimeout
+	}
+	return interval, timeout
+}
+
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
-	if s.ShuttingDown() {
+	ctx, release, ok := s.registerStream(r.Context())
+	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "shutting_down", "服务正在停止", nil)
 		return
 	}
+	defer release()
+	r = r.WithContext(ctx)
 	query := r.URL.Query()
 	if query.Get("market_id") != s.MarketID {
 		writeError(w, http.StatusNotFound, "not_found", "市场不存在", nil)
@@ -41,20 +63,29 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	defer s.Hub.Release(sub)
-	ctx := r.Context()
+	// 取消时立即强关，覆盖阻塞写、空闲连接与关闭握手。
+	go func() { <-ctx.Done(); _ = conn.CloseNow() }()
+	go func() { defer release(); s.readOnly(ctx, conn) }()
+	var slowOnce sync.Once
+	closeSlow := func() {
+		slowOnce.Do(func() {
+			timer := time.AfterFunc(100*time.Millisecond, release)
+			defer timer.Stop()
+			_ = conn.Close(websocket.StatusTryAgainLater, "队列已满")
+			release()
+		})
+	}
 	go func() {
 		select {
 		case <-ctx.Done():
 		case <-sub.Slow():
-			_ = conn.Close(websocket.StatusTryAgainLater, "队列已满")
+			closeSlow()
 		}
 	}()
 	write := func(body []byte) error {
-		timer := time.AfterFunc(3*time.Second, func() {
-			_ = conn.Close(websocket.StatusTryAgainLater, "发送超时")
-		})
-		defer timer.Stop()
-		return conn.Write(ctx, websocket.MessageText, body)
+		writeCtx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
+		defer cancel()
+		return conn.Write(writeCtx, websocket.MessageText, body)
 	}
 	subscribed, _ := json.Marshal(map[string]any{
 		"type": "subscribed", "market_id": s.MarketID, "replay_until_seq": strconv.FormatInt(high, 10),
@@ -67,24 +98,22 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	go s.readOnly(ctx, conn)
-	go s.ping(ctx, conn)
+	go func() { defer release(); s.ping(ctx, conn) }()
 	heart := time.NewTicker(5 * time.Second)
 	defer heart.Stop()
 	for {
 		select {
 		case <-sub.Slow():
-			s.NoteDisconnect()
-			_ = conn.Close(websocket.StatusTryAgainLater, "队列已满")
+			closeSlow()
 			return
 		default:
 		}
 		select {
 		case <-ctx.Done():
-			_ = conn.Close(websocket.StatusNormalClosure, "")
+			_ = conn.CloseNow()
 			return
 		case <-sub.Slow():
-			_ = conn.Close(websocket.StatusTryAgainLater, "队列已满")
+			closeSlow()
 			return
 		case <-heart.C:
 			if !s.writeFrame(write, conn, sub, s.heartbeat()) {
@@ -103,11 +132,6 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeFrame(write func([]byte) error, conn *websocket.Conn, sub *stream.Sub, body []byte) bool {
 	if err := write(body); err != nil {
-		select {
-		case <-sub.Slow():
-			_ = conn.Close(websocket.StatusTryAgainLater, "队列已满")
-		default:
-		}
 		return false
 	}
 	return true
@@ -152,14 +176,15 @@ func (s *Server) readOnly(ctx context.Context, conn *websocket.Conn) {
 }
 
 func (s *Server) ping(ctx context.Context, conn *websocket.Conn) {
-	ticker := time.NewTicker(15 * time.Second)
+	interval, timeout := s.pingTiming()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, timeout)
 			err := conn.Ping(pctx)
 			cancel()
 			if err != nil {

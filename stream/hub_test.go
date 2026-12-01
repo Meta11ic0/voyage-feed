@@ -203,45 +203,69 @@ func TestFlushBatchGapDefence(t *testing.T) {
 // 超过单批上限时逐批追平，批间衔接连续。订阅通道容量小于总量，
 // 需要边投递边消费。
 func TestFlushMultiBatchContiguous(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	hub := NewHub()
 	water := int64(0)
-	hub.Watermark = func(ctx context.Context) (int64, int64, error) { return water, 1, nil }
-	hub.PrepareSnapshot = func(ctx context.Context, after int64, limit int) (int64, int64, []Message, error) {
-		return water, 1, nil, nil
-	}
+	hub.Watermark = func(context.Context) (int64, int64, error) { return water, 1, nil }
+	hub.PrepareSnapshot = func(context.Context, int64, int) (int64, int64, []Message, error) { return water, 1, nil, nil }
+	ack := make(chan int64, 1)
 	hub.Fetch = func(ctx context.Context, after, until int64, limit int) ([]Message, error) {
+		// 下一批只在上一批确实消费完后返回，不依赖调度时间。
+		if after > 0 {
+			select {
+			case consumed := <-ack:
+				if consumed != after {
+					return nil, errors.New("消费确认水位不一致")
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		end := after + int64(limit)
 		if end > until {
 			end = until
 		}
-		// 批间留出时间让消费协程排空通道，模拟持续在线的订阅者。
-		time.Sleep(5 * time.Millisecond)
 		return seqMsgs(after+1, end), nil
 	}
-	hub.prime(context.Background())
-	prep := hub.Prepare(context.Background(), 0)
+	hub.prime(ctx)
+	prep := hub.Prepare(ctx, 0)
 	if prep.Status != 0 {
 		t.Fatalf("Prepare 异常：%d", prep.Status)
 	}
 	done := make(chan []Message, 1)
 	go func() {
 		var got []Message
-		for int64(len(got)) < 2500 {
+		defer func() { done <- got }()
+		for len(got) < 2500 {
 			select {
 			case msg := <-prep.Sub.Chan():
 				got = append(got, msg)
-			case <-time.After(2 * time.Second):
-				done <- got
+				if len(got) == 1000 || len(got) == 2000 {
+					select {
+					case ack <- msg.Seq:
+					case <-ctx.Done():
+						return
+					}
+				}
+			case <-prep.Sub.Slow():
+				return
+			case <-ctx.Done():
 				return
 			}
 		}
-		done <- got
 	}()
 	water = 2500
-	hub.flush(context.Background())
+	hub.flush(ctx)
 	got := <-done
+	if ctx.Err() != nil {
+		t.Fatalf("多批分发超时: %v", ctx.Err())
+	}
 	expectNoSlow(t, prep.Sub)
 	contiguous(t, got, 1, 2500)
+	if last := hub.Last(); last != 2500 {
+		t.Fatalf("最终分发水位%d，期望2500", last)
+	}
 }
 
 // 恢复链路集合等式：被踢前的补发与重连补发合并后恰为 (after, 最终高水位]

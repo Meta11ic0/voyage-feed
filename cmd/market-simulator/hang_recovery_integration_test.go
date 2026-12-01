@@ -649,6 +649,17 @@ func TestShutdownDuringStallWithinGrace(t *testing.T) {
 // 合计 13 秒，须小于容器停止宽限 15 秒；去掉连接池关闭的上限后这里约 15 秒。
 func TestShutdownWhileStallHoldsTransaction(t *testing.T) {
 	e := startHangEnv(t, "one-piece-hang-stop-tx", 2*time.Millisecond)
+	_, seq := e.watermark(t)
+	wsctx, wscancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer wscancel()
+	ws, _, err := websocket.Dial(wsctx, "ws"+strings.TrimPrefix(e.svc.URL, "http")+"/v1/stream?market_id="+e.market+"&after_seq="+strconv.FormatInt(seq, 10), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	if _, _, err := ws.Read(wsctx); err != nil {
+		t.Fatal(err)
+	}
 	e.proxy.freeze.Store(true)
 	// 两条读请求挂在处理器里：HTTP 收尾要等到它的 2 秒上限。
 	stuck := make(chan int, 2)
@@ -659,6 +670,16 @@ func TestShutdownWhileStallHoldsTransaction(t *testing.T) {
 
 	started := time.Now()
 	e.cancel()
+	readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+	defer readCancel()
+	for {
+		if _, _, err := ws.Read(readCtx); err != nil {
+			if readCtx.Err() != nil {
+				t.Fatalf("事务等待期间WS未提前关闭: %v", err)
+			}
+			break
+		}
+	}
 	waitDone(t, e.svc.done, 14*time.Second, "事务在途时停机")
 	elapsed := time.Since(started)
 	if elapsed < 9*time.Second {

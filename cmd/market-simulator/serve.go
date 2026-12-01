@@ -26,20 +26,22 @@ import (
 )
 
 type serveConfig struct {
-	DatabaseURL string
-	HTTPAddr    string
-	MarketID    string
-	DatasetPath string
-	Dataset     []byte
-	Seed        uint64
-	Start       *time.Time
-	Interval    time.Duration
-	Probability int
-	MaxMove     int
-	Budget      int64
-	Retention   int
-	MaxClients  int
-	SendBuffer  int
+	DatabaseURL      string
+	HTTPAddr         string
+	MarketID         string
+	DatasetPath      string
+	Dataset          []byte
+	Seed             uint64
+	Start            *time.Time
+	Interval         time.Duration
+	Probability      int
+	MaxMove          int
+	Budget           int64
+	Retention        int
+	MaxClients       int
+	SendBuffer       int
+	MigrationTimeout time.Duration
+	PublishTimeout   time.Duration
 }
 
 var marketIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,48}$`)
@@ -72,11 +74,14 @@ func serveCommand(args []string, stderr io.Writer) int {
 // 停机预算：等在途事务、等 HTTP 收尾、等连接池关闭，合计 13 秒，须小于三份
 // compose 的 stop_grace_period（15 秒）。改动任何一项都要连着看那个宽限。
 const (
-	genStopWait         = 10 * time.Second
-	httpShutdownTimeout = 2 * time.Second
-	poolCloseTimeout    = 1 * time.Second
-	readHeaderTimeout   = 5 * time.Second
-	startupDialTimeout  = 5 * time.Second
+	genStopWait             = 10 * time.Second
+	httpShutdownTimeout     = 2 * time.Second
+	poolCloseTimeout        = 1 * time.Second
+	readHeaderTimeout       = 5 * time.Second
+	startupDialTimeout      = 5 * time.Second
+	startupMigrationTimeout = 30 * time.Second
+	startupPublishTimeout   = 30 * time.Second
+	startupCloseTimeout     = 2 * time.Second
 )
 
 // genExitAction 把生成器的返回错误映射为进程处置：0 表示正常收尾无需动作，
@@ -407,13 +412,13 @@ func prepareOnce(ctx context.Context, cfg serveConfig) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close(ctx)
-	if err := store.Migrate(ctx, conn); err != nil {
+	defer closeStartupConnection(conn)
+	if err := runStartupStage(ctx, conn, "迁移", cfg.MigrationTimeout, startupMigrationTimeout, func(stage context.Context) error { return store.Migrate(stage, conn) }); err != nil {
 		return err
 	}
-	origin, err := savedOrigin(ctx, conn, cfg)
-	if err != nil {
-		return err
+	var origin time.Time
+	if cfg.Start != nil {
+		origin = *cfg.Start
 	}
 	raw := cfg.Dataset
 	if raw == nil {
@@ -422,30 +427,13 @@ func prepareOnce(ctx context.Context, cfg serveConfig) error {
 			return store.Permanent(fmt.Errorf("数据集文件 %s 无法读取。", cfg.DatasetPath))
 		}
 	}
-	_, err = store.Publish(ctx, conn, store.PublishConfig{
-		MarketID: cfg.MarketID, Dataset: raw, Seed: cfg.Seed, TradeProbabilityBps: cfg.Probability,
-		MaxMoveBps: cfg.MaxMove, CapBudgetCents: cfg.Budget, ClockOrigin: origin,
+	return runStartupStage(ctx, conn, "发布", cfg.PublishTimeout, startupPublishTimeout, func(stage context.Context) error {
+		_, err := store.Publish(stage, conn, store.PublishConfig{
+			MarketID: cfg.MarketID, Dataset: raw, Seed: cfg.Seed, TradeProbabilityBps: cfg.Probability,
+			MaxMoveBps: cfg.MaxMove, CapBudgetCents: cfg.Budget, ClockOrigin: origin,
+		})
+		return err
 	})
-	return err
-}
-
-func savedOrigin(ctx context.Context, conn *pgx.Conn, cfg serveConfig) (time.Time, error) {
-	var origin time.Time
-	err := conn.QueryRow(ctx, `SELECT clock_origin FROM market_instances WHERE market_id = $1`, cfg.MarketID).Scan(&origin)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if cfg.Start != nil {
-			return *cfg.Start, nil
-		}
-		return time.Now().UTC().Truncate(time.Second), nil
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-	origin = origin.UTC().Truncate(time.Second)
-	if cfg.Start != nil && !cfg.Start.Equal(origin) {
-		return time.Time{}, store.Permanent(fmt.Errorf("环境变量 MARKET_START_TIME 与已保存起点冲突。"))
-	}
-	return origin, nil
 }
 
 // newHTTPServer 构造 HTTP 服务。请求头限时：残缺或慢速的请求头不能长期占住连接。

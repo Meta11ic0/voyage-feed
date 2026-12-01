@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -258,271 +257,6 @@ func verifyScale(base, market string, stderr io.Writer) int {
 	return verifyScaleRun(base, market, stderr, scaleOptions{window: 60 * time.Second, clients: 10, catch: 5 * time.Second})
 }
 
-func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int {
-	if opt.window <= 0 {
-		opt.window = 60 * time.Second
-	}
-	if opt.clients <= 0 {
-		opt.clients = 10
-	}
-	if opt.catch <= 0 {
-		opt.catch = 5 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), opt.window+opt.catch+15*time.Second)
-	defer cancel()
-	if verifyReady(base, stderr) != 0 {
-		return 1
-	}
-	fmt.Fprintf(stderr, "scale 硬件 %s\n", containerHardware())
-	status, err := getJSON(ctx, base+"/v1/markets/"+market+"/status")
-	if err != nil {
-		fmt.Fprintln(stderr, "status 读取失败。")
-		return 1
-	}
-	after := asString(status["last_event_seq"])
-	cursor, err := strconv.ParseInt(after, 10, 64)
-	if err != nil {
-		fmt.Fprintln(stderr, "status 序号无效。")
-		return 1
-	}
-	startBody, err := getText(ctx, base+"/metrics")
-	if err != nil {
-		fmt.Fprintln(stderr, "metrics 读取失败。")
-		return 1
-	}
-	startHist, ok := parseHist(startBody)
-	if !ok {
-		fmt.Fprintln(stderr, "写入直方图缺失。")
-		return 1
-	}
-	wsURL := strings.Replace(base, "http", "ws", 1) + "/v1/stream?market_id=" + market + "&after_seq=" + after
-	type result struct {
-		seqs []int64
-		lags []float64
-		last int64
-		err  error
-	}
-	results := make([]result, opt.clients)
-	var wg sync.WaitGroup
-	stop := time.Now().Add(opt.window)
-	var reqMu sync.Mutex
-	var samples []float64
-	var reqErr int
-	var reqErrs []string
-	windowStart := time.Now()
-	sampleCtx, sampleCancel := context.WithCancel(ctx)
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			started := time.Now()
-			_, err := getJSON(sampleCtx, base+"/v1/markets/"+market+"/status")
-			if sampleCtx.Err() != nil {
-				// 采样器随窗口结束被取消：在途请求的取消不是请求失败。
-				return
-			}
-			reqMu.Lock()
-			if err != nil {
-				reqErr++
-				// 保留前几次失败的偏移与原文，供定因；不参与判定。
-				if len(reqErrs) < 5 {
-					reqErrs = append(reqErrs, fmt.Sprintf("t=%.1fs %v", started.Sub(windowStart).Seconds(), err))
-				}
-			} else {
-				samples = append(samples, time.Since(started).Seconds())
-			}
-			reqMu.Unlock()
-			select {
-			case <-sampleCtx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	for i := 0; i < opt.clients; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			conn, _, err := websocket.Dial(ctx, wsURL, nil)
-			if err != nil {
-				results[i].err = err
-				return
-			}
-			defer conn.CloseNow()
-			first := true
-			for time.Now().Before(stop) {
-				readCtx, cancelRead := context.WithDeadline(ctx, stop)
-				_, payload, err := conn.Read(readCtx)
-				cancelRead()
-				if err != nil {
-					if ctx.Err() == nil && time.Now().Before(stop.Add(-time.Second)) {
-						results[i].err = err
-					}
-					return
-				}
-				var body map[string]any
-				if json.Unmarshal(payload, &body) != nil {
-					results[i].err = fmt.Errorf("事件无法解析")
-					return
-				}
-				kind := asString(body["type"])
-				if kind != "trade" && kind != "session" {
-					continue
-				}
-				seq, err := strconv.ParseInt(asString(body["event_seq"]), 10, 64)
-				if err != nil {
-					results[i].err = err
-					return
-				}
-				if first && seq != cursor+1 {
-					results[i].err = errScaleFirst
-					return
-				}
-				first = false
-				results[i].seqs = append(results[i].seqs, seq)
-				results[i].last = seq
-				stamp := asString(body["generated_at"])
-				if !millisStamp(stamp) {
-					results[i].err = errScaleMillis
-					return
-				}
-				when, err := time.Parse(time.RFC3339Nano, stamp)
-				if err != nil {
-					results[i].err = err
-					return
-				}
-				lag := time.Since(when).Seconds()
-				if lag < 0 {
-					lag = 0
-				}
-				results[i].lags = append(results[i].lags, lag)
-			}
-		}(i)
-	}
-	wg.Wait()
-	sampleCancel()
-	// 追平时限从窗口结束起计，并约束其间的指标请求本身。
-	windowEnd := time.Now()
-	catchDeadline := windowEnd.Add(opt.catch)
-	catchCtx, catchCancel := context.WithDeadline(ctx, catchDeadline)
-	defer catchCancel()
-	var lags []float64
-	var total int
-	for i, item := range results {
-		if errors.Is(item.err, errScaleFirst) {
-			fmt.Fprintln(stderr, "压测首条序号不连续。")
-			return 1
-		}
-		if errors.Is(item.err, errScaleMillis) {
-			fmt.Fprintln(stderr, "generated_at 缺少毫秒。")
-			return 1
-		}
-		if item.err != nil {
-			fmt.Fprintf(stderr, "订阅 %d 失败。\n", i+1)
-			return 1
-		}
-		if len(item.seqs) == 0 {
-			fmt.Fprintln(stderr, "压测期间没有事件。")
-			return 1
-		}
-		for j := 1; j < len(item.seqs); j++ {
-			if item.seqs[j] != item.seqs[j-1]+1 {
-				fmt.Fprintf(stderr, "订阅 %d 序号不连续。\n", i+1)
-				return 1
-			}
-		}
-		lags = append(lags, item.lags...)
-		total += len(item.seqs)
-	}
-	endBody, err := getText(catchCtx, base+"/metrics")
-	if err != nil {
-		fmt.Fprintln(stderr, "metrics 读取失败。")
-		return 1
-	}
-	committed, dispatched, okGauge := gaugePair(endBody)
-	if !okGauge || committed <= 0 || dispatched < 0 {
-		fmt.Fprintln(stderr, "水位指标缺失或非法。")
-		return 1
-	}
-	target := committed // 固定追平目标：窗口末已提交水位
-	for i, item := range results {
-		fmt.Fprintf(stderr, "scale 客户端 %d 水位差=%d\n", i+1, committed-item.last)
-	}
-	sizes := parseTableBytes(endBody)
-	for _, name := range scaleTables {
-		value, found := sizes[name]
-		if !found {
-			fmt.Fprintf(stderr, "表体积指标缺失。\n")
-			return 1
-		}
-		fmt.Fprintf(stderr, "scale 表 %s 字节=%d\n", name, value)
-	}
-	endHist, ok := parseHist(endBody)
-	if !ok {
-		fmt.Fprintln(stderr, "写入直方图缺失。")
-		return 1
-	}
-	writeP95, _, kind := histWindow(startHist, endHist)
-	switch kind {
-	case "restart":
-		fmt.Fprintln(stderr, "窗口内重启。")
-		return 1
-	case "empty":
-		fmt.Fprintln(stderr, "窗口内无提交。")
-		return 1
-	case "missing":
-		fmt.Fprintln(stderr, "写入直方图缺失。")
-		return 1
-	}
-	caught := dispatched >= target
-	for !caught {
-		body, err := getText(catchCtx, base+"/metrics")
-		if err == nil {
-			_, d, gok := gaugePair(body)
-			if !gok {
-				fmt.Fprintln(stderr, "追平轮询水位指标缺失或非法。")
-				return 1
-			}
-			if d >= target {
-				caught = true
-				break
-			}
-		}
-		if time.Now().After(catchDeadline) {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	reqMu.Lock()
-	reqP95 := percentile(samples, 0.95)
-	reqN := len(samples)
-	reqFailed := reqErr
-	failedDetail := append([]string(nil), reqErrs...)
-	reqMu.Unlock()
-	for i, detail := range failedDetail {
-		fmt.Fprintf(stderr, "scale 请求错误 %d %s\n", i+1, detail)
-	}
-	receiveP95 := percentile(lags, 0.95)
-	fmt.Fprintf(stderr, "scale 订阅=%d 秒=%.0f 事件=%d 请求样本=%d 请求错误=%d 请求p95=%.3fs 写入p95上限=%.3fs 收到p95=%.3fs 已提交=%d 已发送=%d\n", opt.clients, opt.window.Seconds(), total/opt.clients, reqN, reqFailed, reqP95, writeP95, receiveP95, committed, dispatched)
-	if !caught {
-		fmt.Fprintln(stderr, "结束后 5 秒内没有追平。")
-		return 1
-	}
-	if writeP95 >= 0.25 {
-		fmt.Fprintln(stderr, "写入 p95 达到 250 毫秒。")
-		return 1
-	}
-	if receiveP95 >= 1 {
-		fmt.Fprintln(stderr, "收到事件 p95 达到 1 秒。")
-		return 1
-	}
-	if reqN == 0 || math.IsNaN(reqP95) || math.IsInf(reqP95, 0) {
-		fmt.Fprintln(stderr, "请求样本为空或请求 p95 不是有限数。")
-		return 1
-	}
-	return 0
-}
-
 func containerHardware() string {
 	mem := "unknown"
 	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
@@ -545,48 +279,94 @@ func containerHardware() string {
 	return fmt.Sprintf("视角=容器 nproc=%d mem_total=%s cgroup_memory=%s", runtime.NumCPU(), mem, cgroup)
 }
 
+var commitHistBounds = [...]float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, math.Inf(1)}
+
 type histSnap struct {
 	bounds []float64
 	counts []uint64
+	count  uint64
 }
 
+func histCount(text string) (uint64, bool) {
+	if text == "" {
+		return 0, false
+	}
+	for _, c := range text {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	count, err := strconv.ParseUint(text, 10, 64)
+	return count, err == nil
+}
+func validHist(snap histSnap) bool {
+	if len(snap.bounds) != len(commitHistBounds) || len(snap.counts) != len(commitHistBounds) {
+		return false
+	}
+	for i, bound := range snap.bounds {
+		if bound != commitHistBounds[i] || i > 0 && snap.counts[i] < snap.counts[i-1] {
+			return false
+		}
+	}
+	return snap.count == snap.counts[len(snap.counts)-1]
+}
 func parseHist(body string) (histSnap, bool) {
 	var snap histSnap
+	seenCount := false
+	const prefix = "market_tick_commit_seconds_bucket{le=\""
 	for _, line := range strings.Split(body, "\n") {
-		if !strings.HasPrefix(line, "market_tick_commit_seconds_bucket{le=\"") {
+		if strings.HasPrefix(line, "market_tick_commit_seconds_count") {
+			fields := strings.Fields(line)
+			if seenCount || len(fields) != 2 || fields[0] != "market_tick_commit_seconds_count" {
+				return snap, false
+			}
+			count, ok := histCount(fields[1])
+			if !ok {
+				return snap, false
+			}
+			snap.count = count
+			seenCount = true
 			continue
 		}
-		rest := strings.TrimPrefix(line, "market_tick_commit_seconds_bucket{le=\"")
-		parts := strings.SplitN(rest, "\"} ", 2)
-		if len(parts) != 2 {
+		if !strings.HasPrefix(line, "market_tick_commit_seconds_bucket") {
 			continue
+		}
+		if !strings.HasPrefix(line, prefix) {
+			return snap, false
+		}
+		parts := strings.SplitN(strings.TrimPrefix(line, prefix), "\"} ", 2)
+		if len(parts) != 2 {
+			return snap, false
 		}
 		var bound float64
 		if parts[0] == "+Inf" {
 			bound = math.Inf(1)
 		} else {
 			parsed, err := strconv.ParseFloat(parts[0], 64)
-			if err != nil {
-				continue
+			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+				return snap, false
 			}
 			bound = parsed
 		}
-		count, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
-		if err != nil {
-			continue
+		count, ok := histCount(strings.TrimSpace(parts[1]))
+		if !ok {
+			return snap, false
 		}
 		snap.bounds = append(snap.bounds, bound)
 		snap.counts = append(snap.counts, count)
 	}
-	return snap, len(snap.counts) > 0
+	return snap, seenCount && validHist(snap)
 }
 
 func histWindow(start, end histSnap) (p95 float64, total uint64, kind string) {
-	if len(start.counts) == 0 || len(start.counts) != len(end.counts) {
+	if !validHist(start) || !validHist(end) {
 		return math.Inf(1), 0, "missing"
 	}
 	delta := make([]uint64, len(end.counts))
 	for i := range end.counts {
+		if start.bounds[i] != end.bounds[i] {
+			return math.Inf(1), 0, "missing"
+		}
 		if end.counts[i] < start.counts[i] {
 			return 0, 0, "restart"
 		}
@@ -596,6 +376,9 @@ func histWindow(start, end histSnap) (p95 float64, total uint64, kind string) {
 		}
 	}
 	total = delta[len(delta)-1]
+	if end.count < start.count || end.count-start.count != total {
+		return 0, 0, "restart"
+	}
 	if total == 0 {
 		return 0, 0, "empty"
 	}

@@ -29,6 +29,10 @@ type Server struct {
 	mu              sync.Mutex
 	lockHeld        bool
 	shutting        bool
+	wsPingInterval  time.Duration
+	wsPongTimeout   time.Duration
+	wsNext          uint64
+	wsCancels       map[uint64]context.CancelFunc
 	lastCommit      time.Time
 	lastSeq         int64
 	lastTick        int64
@@ -69,7 +73,29 @@ func (s *Server) SetLocked(held bool) {
 func (s *Server) SetShuttingDown(down bool) {
 	s.mu.Lock()
 	s.shutting = down
+	if down {
+		for _, cancel := range s.wsCancels {
+			cancel()
+		}
+	}
 	s.mu.Unlock()
+}
+
+// registerStream 与停机标志共锁，包含尚在准备回放的请求。
+func (s *Server) registerStream(parent context.Context) (context.Context, func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutting {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if s.wsCancels == nil {
+		s.wsCancels = make(map[uint64]context.CancelFunc)
+	}
+	s.wsNext++
+	id := s.wsNext
+	s.wsCancels[id] = cancel
+	return ctx, func() { cancel(); s.mu.Lock(); delete(s.wsCancels, id); s.mu.Unlock() }, true
 }
 
 func (s *Server) ShuttingDown() bool {

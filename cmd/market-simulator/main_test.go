@@ -20,7 +20,7 @@ func TestDispatch(t *testing.T) {
 	}{
 		{name: "serve", args: []string{"serve"}, code: 2, stderr: "serve 需要环境变量 DATABASE_URL。\n"},
 		{name: "dataset fetch", args: []string{"dataset", "fetch"}, code: 2, stderr: "dataset fetch 需要 --out-dir。\n"},
-		{name: "dataset build", args: []string{"dataset", "build"}, code: 2, stderr: "dataset build 需要 --characters、--appearances、--rankings、--source-manifest、--cutoff-chapter、--overrides 和 --out。\n"},
+		{name: "dataset build", args: []string{"dataset", "build"}, code: 2, stderr: "dataset build 需要 --characters、--appearances、--rankings、--source-manifest、--cutoff-chapter、--overrides 及 --out 或 --out-dir。\n"},
 		{name: "verify", args: []string{"verify"}, code: 2, stderr: "verify 需要 --profile ready、smoke 或 scale。\n"},
 		{name: "verify scale", args: []string{"verify", "--profile", "scale", "--base-url", "http://" + closed}, code: 1, stderr: "readyz 没有响应。\n"},
 		{name: "dataset missing", args: []string{"dataset"}, code: 2, stderr: "dataset 需要子命令 fetch 或 build。\n"},

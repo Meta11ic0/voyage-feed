@@ -166,8 +166,16 @@ func assertSlow(t *testing.T, svc *service, dbURL string) {
 			continue
 		}
 		var closed websocket.CloseError
-		if !errors.As(err, &closed) || closed.Code != websocket.StatusTryAgainLater {
-			t.Fatalf("slow close after %d frames: %v", reads, err)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("slow close timed out after %d frames: %v", reads, err)
+		}
+		// 不读取的客户端可能在收到关闭帧前被有界强关；可写1013另有独立断言。
+		if errors.As(err, &closed) {
+			if closed.Code != websocket.StatusTryAgainLater {
+				t.Fatalf("slow close after %d frames: %v", reads, err)
+			}
+		} else if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("slow transport after %d frames: %v", reads, err)
 		}
 		sawClose = true
 	}

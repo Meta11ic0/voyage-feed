@@ -199,20 +199,17 @@ func TestScaleStubSkipsFirst(t *testing.T) {
 }
 
 func TestHistWindow(t *testing.T) {
-	bounds := []float64{0.1, 0.25, 1}
-	start := histSnap{bounds: bounds, counts: []uint64{0, 0, 0}}
-	_, _, kind := histWindow(start, start)
-	if kind != "empty" {
+	bounds := append([]float64(nil), commitHistBounds[:]...)
+	start := histSnap{bounds: bounds, counts: make([]uint64, len(bounds)), count: 0}
+	if _, _, kind := histWindow(start, start); kind != "empty" {
 		t.Fatalf("空窗口 %s", kind)
 	}
-	restart := histSnap{bounds: bounds, counts: []uint64{0, 0, 1}}
-	_, _, kind = histWindow(restart, start)
-	if kind != "restart" {
+	restart := histSnap{bounds: bounds, counts: []uint64{0, 0, 0, 0, 0, 0, 0, 0, 1}, count: 1}
+	if _, _, kind := histWindow(restart, start); kind != "restart" {
 		t.Fatalf("回退窗口 %s", kind)
 	}
-	end := histSnap{bounds: bounds, counts: []uint64{1, 10, 10}}
-	p95, total, kind := histWindow(start, end)
-	if kind != "ok" || total != 10 || p95 != 0.25 {
+	end := histSnap{bounds: bounds, counts: []uint64{0, 0, 0, 1, 10, 10, 10, 10, 10}, count: 10}
+	if p95, total, kind := histWindow(start, end); kind != "ok" || total != 10 || p95 != 0.25 {
 		t.Fatalf("p95=%v total=%d kind=%s", p95, total, kind)
 	}
 }
@@ -365,7 +362,7 @@ func (s *feedStub) writeMetrics(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"0.5\"} 10\n")
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"1\"} 10\n")
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"2\"} 10\n")
-		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\nmarket_tick_commit_seconds_count 10\n")
 		s.writeGauge(&b, n)
 		for _, name := range scaleTables {
 			b.WriteString("market_db_table_bytes{table=\"" + name + "\"} 1\n")
@@ -375,7 +372,7 @@ func (s *feedStub) writeMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.mode == "scale-nogauge" && n > 1 {
 		// 末取缺水位行：判失败。
-		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\n")
+		b.WriteString("market_tick_commit_seconds_bucket{le=\"+Inf\"} 10\nmarket_tick_commit_seconds_count 10\n")
 		b.WriteString("# EOF\n")
 		_, _ = w.Write([]byte(b.String()))
 		return
@@ -386,11 +383,16 @@ func (s *feedStub) writeMetrics(w http.ResponseWriter, r *http.Request) {
 	for _, bound := range []string{"0.1", "0.25", "0.5", "1", "2", "+Inf"} {
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} " + strconv.FormatUint(filled, 10) + "\n")
 	}
+	b.WriteString("market_tick_commit_seconds_count " + strconv.FormatUint(filled, 10) + "\n")
 	s.writeGauge(&b, n)
 	for _, name := range scaleTables {
 		b.WriteString("market_db_table_bytes{table=\"" + name + "\"} 4096\n")
 	}
-	_, _ = io.WriteString(w, b.String())
+	text := b.String()
+	if n > 1 && strings.HasPrefix(s.mode, "scale-hist-") {
+		text = histogramCorruption(strings.TrimPrefix(s.mode, "scale-hist-"), text)
+	}
+	_, _ = io.WriteString(w, text)
 }
 
 // writeGauge 写出已提交、已发送两行水位。第 2 次读取起是窗口后的读取，各失败模式在此制造偏离。
@@ -456,6 +458,39 @@ func (s *feedStub) stream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	if strings.HasPrefix(mode, "scale") {
+		raw, _ := json.Marshal(map[string]any{"type": "subscribed", "market_id": "stub", "replay_until_seq": strconv.FormatInt(after, 10)})
+		if err := conn.Write(r.Context(), websocket.MessageText, raw); err != nil {
+			return
+		}
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; i < 50; i++ {
+			seq := start + int64(i)
+			if mode == "scale-midskip" && i >= 2 {
+				seq++
+			}
+			raw, _ := json.Marshal(s.event(seq))
+			writeCtx, cancel := context.WithTimeout(r.Context(), time.Second)
+			err := conn.Write(writeCtx, websocket.MessageText, raw)
+			cancel()
+			if err != nil {
+				return
+			}
+			select {
+			case <-errc:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+		}
+		select {
+		case <-errc:
+		case <-r.Context().Done():
+		}
+		return
+	}
 	for i := 0; i < 8; i++ {
 		seq := start + int64(i)
 		if mode == "scale-midskip" && i >= 2 {
@@ -735,5 +770,18 @@ func TestScaleStubOwnCancelNotAFailure(t *testing.T) {
 	})
 	if code != 0 || !strings.Contains(stderr, "请求错误=0 ") || strings.Contains(stderr, "scale 请求错误") {
 		t.Fatalf("退出码 %d，stderr：%s", code, stderr)
+	}
+}
+
+func TestScaleStubRejectsMalformedHistogram(t *testing.T) {
+	for _, mode := range histogramBadModes {
+		t.Run(mode, func(t *testing.T) {
+			code, stderr := runStub(t, "scale-hist-"+mode, func(base string, out io.Writer) int {
+				return verifyScaleRun(base, "stub", out, scaleOptions{window: 200 * time.Millisecond, clients: 1, catch: 300 * time.Millisecond})
+			})
+			if code == 0 || !strings.Contains(stderr, "写入直方图缺失。") {
+				t.Fatalf("非法直方图退出%d: %s", code, stderr)
+			}
+		})
 	}
 }
