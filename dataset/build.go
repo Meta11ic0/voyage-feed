@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 type manifestItem struct {
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	FetchedAt string `json:"fetched_at"`
+	Name      string  `json:"name"`
+	URL       string  `json:"url"`
+	FetchedAt string  `json:"fetched_at"`
+	SHA256    *string `json:"sha256"`
 }
 
 func Build(in BuildInput) ([]byte, []byte, error) {
@@ -23,6 +25,19 @@ func Build(in BuildInput) ([]byte, []byte, error) {
 	manifest, err := parseManifest(in.SourceManifest)
 	if err != nil {
 		return nil, nil, err
+	}
+	for _, source := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"characters", in.Characters},
+		{"appearances", in.Appearances},
+		{"rankings", in.Rankings},
+	} {
+		expected := manifest[source.name].SHA256
+		if expected != nil && !strings.EqualFold(*expected, shaHex(source.raw)) {
+			return nil, nil, fmt.Errorf("来源清单 %s 的 SHA-256 与输入文件不符", source.name)
+		}
 	}
 	overrides, err := ParseOverrides(in.Overrides)
 	if err != nil {
@@ -217,6 +232,9 @@ func Build(in BuildInput) ([]byte, []byte, error) {
 			PopularityRank: row.rank,
 		})
 	}
+	if len(instruments) == 0 {
+		return nil, nil, fmt.Errorf("没有可发布的标的")
+	}
 	sort.Slice(instruments, func(i, j int) bool {
 		return instruments[i].InstrumentID < instruments[j].InstrumentID
 	})
@@ -303,6 +321,12 @@ func parseManifest(raw []byte) (map[string]manifestItem, error) {
 	for _, item := range doc.Items {
 		if item.Name == "" || item.URL == "" || item.FetchedAt == "" {
 			return nil, fmt.Errorf("来源清单缺少 name、url 或 fetched_at")
+		}
+		if _, ok := out[item.Name]; ok {
+			return nil, fmt.Errorf("来源清单重复登记 %s", item.Name)
+		}
+		if _, err := time.Parse(time.RFC3339, item.FetchedAt); err != nil {
+			return nil, fmt.Errorf("来源清单 %s 的 fetched_at 不是 RFC3339 时间", item.Name)
 		}
 		out[item.Name] = item
 	}

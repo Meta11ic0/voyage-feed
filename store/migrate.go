@@ -47,7 +47,7 @@ func applyOne(ctx context.Context, conn *pgx.Conn, version, sql string) error {
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM information_schema.tables
-			WHERE table_schema = 'public' AND table_name = 'schema_migrations'
+			WHERE table_schema = current_schema() AND table_name = 'schema_migrations'
 		)`).Scan(&exists); err != nil {
 		return err
 	}

@@ -44,6 +44,110 @@ func TestSmokeStubTickOnly(t *testing.T) {
 	}
 }
 
+func TestSmokeStubInvalidOrDecreasingWatermark(t *testing.T) {
+	for mode, want := range map[string]string{
+		"invalid-start-tick": "status 水位无效。",
+		"invalid-next-seq":   "status 水位无效。",
+		"tick-retreat":       "status 水位回退。",
+		"seq-retreat":        "status 水位回退。",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			code, stderr := runStub(t, mode, func(base string, stderr io.Writer) int {
+				return verifySmokeWithin(base, "stub", stderr, 3*time.Second)
+			})
+			if code == 0 || !strings.Contains(stderr, want) {
+				t.Fatalf("exit %d stderr %s", code, stderr)
+			}
+		})
+	}
+}
+
+func TestSmokeStubRetainedHistory(t *testing.T) {
+	stub := &feedStub{mode: "normal"}
+	var mu sync.Mutex
+	var cursors []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			mu.Lock()
+			stub.statusHits++
+			hit := stub.statusHits
+			mu.Unlock()
+			tick, seq := "1", "3"
+			if hit > 1 {
+				tick, seq = "2", "4"
+			}
+			writeStubJSON(w, map[string]string{"logical_tick": tick, "last_event_seq": seq, "first_retained_seq": "3"})
+			return
+		case strings.HasSuffix(r.URL.Path, "/events") && r.URL.Query().Get("limit") == "5":
+			after := r.URL.Query().Get("after_seq")
+			mu.Lock()
+			cursors = append(cursors, after)
+			mu.Unlock()
+			if after != "3" {
+				writeStubExpired(w, "4")
+				return
+			}
+		}
+		stub.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	var stderr strings.Builder
+	code := verifySmokeWithin(srv.URL, "stub", &stderr, 3*time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	if code != 0 || strings.Join(cursors, ",") != "2,3" {
+		t.Fatalf("exit %d cursors %v stderr %s", code, cursors, &stderr)
+	}
+}
+
+func TestSmokeHistoryRetryBound(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		boundary func(after int) string
+		attempts int
+	}{
+		{"advancing boundary", http.StatusGone, func(after int) string { return strconv.Itoa(after + 2) }, 4},
+		{"unchanged boundary", http.StatusGone, func(after int) string { return strconv.Itoa(after + 1) }, 1},
+		{"invalid boundary", http.StatusGone, func(int) string { return "invalid" }, 1},
+		{"non-410 error", http.StatusServiceUnavailable, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			attempts := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				attempts++
+				mu.Unlock()
+				if tc.boundary == nil {
+					w.WriteHeader(tc.status)
+					return
+				}
+				after, _ := strconv.Atoi(r.URL.Query().Get("after_seq"))
+				writeStubExpired(w, tc.boundary(after))
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := smokeHistory(ctx, srv.URL, "5")
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil || attempts != tc.attempts {
+				t.Fatalf("attempts %d, err %v", attempts, err)
+			}
+		})
+	}
+}
+
+func writeStubExpired(w http.ResponseWriter, retained string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusGone)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+		"code": "cursor_expired", "details": map[string]string{"first_retained_seq": retained},
+	}})
+}
+
 func TestSmokeStubSkipReplay(t *testing.T) {
 	_, stderr := runStub(t, "skip-replay", func(base string, stderr io.Writer) int {
 		code := verifySmokeWithin(base, "stub", stderr, 3*time.Second)
@@ -169,7 +273,7 @@ func (s *feedStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "stub sample failure", http.StatusInternalServerError)
 			return
 		}
-		writeStubJSON(w, map[string]any{"logical_tick": tick, "last_event_seq": seq, "state": "running"})
+		writeStubJSON(w, map[string]any{"logical_tick": tick, "last_event_seq": seq, "first_retained_seq": "1", "state": "running"})
 	case strings.HasSuffix(r.URL.Path, "/snapshot"):
 		writeStubJSON(w, map[string]any{
 			"as_of_seq": "4",
@@ -214,10 +318,20 @@ func (s *feedStub) nextStatus() (tick, seq string, broken bool) {
 		return "8", "20", false
 	}
 	if s.statusHits == 1 {
+		if s.mode == "invalid-start-tick" {
+			return "-1", "1", false
+		}
 		return "1", "1", false
 	}
-	if s.mode == "tick-only" {
+	switch s.mode {
+	case "tick-only":
 		return "2", "1", false
+	case "invalid-next-seq":
+		return "3", "1e4", false
+	case "tick-retreat":
+		return "0", "4", false
+	case "seq-retreat":
+		return "3", "0", false
 	}
 	return "3", "4", false
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +17,38 @@ import (
 	"voyage-feed/httpapi"
 	"voyage-feed/store"
 )
+
+func TestPrepareMarketRejectsInvalidDatabaseURL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := prepareMarket(ctx, serveConfig{
+		DatabaseURL: "postgres://voyage:private-test-value@127.0.0.1:invalid/voyage_test",
+	})
+	if err == nil || err.Error() != "环境变量 DATABASE_URL 格式无效。" || ctx.Err() != nil {
+		t.Fatal("invalid DSN must fail immediately with a fixed diagnostic")
+	}
+}
+
+func TestStartupDialTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), startupDialTimeout+3*time.Second)
+	defer cancel()
+	url := "postgres://voyage@" + listener.Addr().String() + "/voyage_test?sslmode=disable"
+	started := time.Now()
+	conn, err := connectAtStartup(ctx, url)
+	elapsed := time.Since(started)
+	if conn != nil {
+		_ = conn.Close(context.Background())
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil ||
+		elapsed < startupDialTimeout || elapsed > startupDialTimeout+2*time.Second {
+		t.Fatalf("startup dial error=%v elapsed=%s parent error=%v", err, elapsed, ctx.Err())
+	}
+}
 
 func TestGenExitAction(t *testing.T) {
 	if code, msg := genExitAction(nil); code != 0 || msg != "" {

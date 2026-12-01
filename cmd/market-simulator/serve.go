@@ -58,7 +58,10 @@ func serveCommand(args []string, stderr io.Writer) int {
 	defer stop()
 	svc, err := runServe(ctx, cfg)
 	if err != nil {
-		fmt.Fprintln(stderr, err.Error())
+		if ctx.Err() != nil {
+			return 0
+		}
+		fmt.Fprintln(stderr, store.RedactSecrets(err.Error()))
 		return 1
 	}
 	<-ctx.Done()
@@ -73,6 +76,7 @@ const (
 	httpShutdownTimeout = 2 * time.Second
 	poolCloseTimeout    = 1 * time.Second
 	readHeaderTimeout   = 5 * time.Second
+	startupDialTimeout  = 5 * time.Second
 )
 
 // genExitAction 把生成器的返回错误映射为进程处置：0 表示正常收尾无需动作，
@@ -209,8 +213,6 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		listener = bufListener{Listener: listener, size: cfg.SendBuffer}
 	}
 	srv := newHTTPServer(api)
-	go srv.Serve(listener)
-	go hub.Run(ctx)
 	type generation struct {
 		cancel context.CancelFunc
 		done   chan struct{}
@@ -229,7 +231,7 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		if current != nil {
 			return nil
 		}
-		conn, err := pgx.Connect(ctx, cfg.DatabaseURL)
+		conn, err := connectAtStartup(ctx, cfg.DatabaseURL)
 		if err != nil {
 			api.NoteDBError()
 			return err
@@ -268,6 +270,9 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 			}
 			genMu.Unlock()
 			close(handle.done)
+			if gctx.Err() != nil {
+				return
+			}
 			if action, msg := genExitAction(runErr); action > 0 {
 				// 锁冲突立即退出；其他意外错误同样退出交容器重启，
 				// 不留 HTTP 可答而生成器缺失的僵尸窗口。
@@ -278,8 +283,12 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		return nil
 	}
 	if err := startGen(); err != nil {
+		_ = listener.Close()
+		closePoolWithin(pool, poolCloseTimeout)
 		return nil, err
 	}
+	go srv.Serve(listener)
+	go hub.Run(ctx)
 	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()
@@ -349,6 +358,9 @@ func (b bufListener) Accept() (net.Conn, error) {
 const prepareRetryLogInterval = 30 * time.Second
 
 func prepareMarket(ctx context.Context, cfg serveConfig) error {
+	if _, err := pgx.ParseConfig(cfg.DatabaseURL); err != nil {
+		return fmt.Errorf("环境变量 DATABASE_URL 格式无效。")
+	}
 	backoff := 250 * time.Millisecond
 	var lastLog time.Time
 	for {
@@ -358,6 +370,9 @@ func prepareMarket(ctx context.Context, cfg serveConfig) error {
 		err := prepareOnce(ctx, cfg)
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if !temporary(err) {
 			return err
@@ -381,8 +396,14 @@ func prepareMarket(ctx context.Context, cfg serveConfig) error {
 	}
 }
 
+func connectAtStartup(ctx context.Context, databaseURL string) (*pgx.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, startupDialTimeout)
+	defer cancel()
+	return pgx.Connect(dialCtx, databaseURL)
+}
+
 func prepareOnce(ctx context.Context, cfg serveConfig) error {
-	conn, err := pgx.Connect(ctx, cfg.DatabaseURL)
+	conn, err := connectAtStartup(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}

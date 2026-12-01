@@ -58,6 +58,8 @@ docker compose down
 
 本机的 Compose 项目名带 `-v2`，对应 `random-v2` 规则的数据卷；改名前的项目名 `voyage-feed`、`market-simulator-full`、`market-simulator-scale` 对应 `random-v1` 规则的旧卷。**同一个 `market_id` 在旧卷和新卷里是两个互不相干的市场**（例如 `one-piece-dev` 在 `voyage-feed_db-data` 里是 v1 市场，在 `voyage-feed-v2_db-data` 里是另一个 v2 市场）。当前 `/status` 的 `model_version` 说明在用的是哪一个。
 
+切换基线或换用另一个数据卷时，先断开订阅并清除客户端保存的旧游标。即使地址、`market_id` 和 `model_version` 都一样，也要从切换后的 `/snapshot` 获取新的 `as_of_seq`，再建立订阅。
+
 启动旧基线（例如做对照或回滚）时显式指定旧项目名，并且**不要带 `--build`**，否则会用新代码覆盖旧镜像。两套开发环境都占 8787 端口，不能同时运行。上一节的停止步骤如果没做，先执行 `docker compose down`。
 
 ```sh
@@ -88,7 +90,7 @@ docker compose exec -T db psql -U voyage -d voyage -tAc "SELECT count(*) FROM ma
 docker compose exec -T db dropdb -U voyage voyage_restore
 ```
 
-上面这几条验证到「备份能恢复进一个空库」。行情进程在跑时两个行数会差几行（备份之后又有新成交），属正常。**让服务改用恢复出的数据继续运行没有验证过**：恢复较早的备份会让事件序号回退，连过的客户端会把重用的序号当成已读，规则是恢复后以**新的 `MARKET_ID`** 运行（见 DESIGN §7.1）。目前没有把恢复出的数据改挂到新市场 ID 的工具，需要手工改五张表里的 `market_id`，这一步既没有实现也没有验证。
+上面这几条验证到「备份能恢复进一个空库」。行情进程在跑时两个行数会差几行（备份之后又有新成交），属正常。**让服务改用恢复出的数据继续运行没有验证过**：恢复较早的备份会让事件序号回退，连过的客户端会把重用的序号当成已读，规则是恢复后以**新的 `MARKET_ID`** 运行（见 DESIGN §7.1）。客户端切换到恢复后的市场时也须清除旧游标，重新取快照后再订阅。目前没有把恢复出的数据改挂到新市场 ID 的工具，需要手工改五张表里的 `market_id`，这一步既没有实现也没有验证。
 
 导出逐笔做研究时带上模型版本，新旧版本的数据不要混用（在开发环境里执行，文件落在当前目录）：
 
@@ -140,30 +142,53 @@ AS_OF=$(curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot | python
 
 ```js
 const base = 'http://127.0.0.1:8787/v1/markets/one-piece-dev';
-let last = 0;
+let last;
 let ws;
 const open = (afterSeq) => {
-  ws = new WebSocket(`ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=${afterSeq}`);
-  ws.onmessage = e => { const m = JSON.parse(e.data); console.log(m); if (m.event_seq) last = Number(m.event_seq); };
-  ws.onclose = e => console.log('关闭码', e.code, '最后连续序号', last);
+  last = BigInt(afterSeq);
+  const conn = new WebSocket(`ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=${last}`);
+  ws = conn;
+  conn.onmessage = e => {
+    if (conn !== ws || conn.readyState !== WebSocket.OPEN) return;
+    const m = JSON.parse(e.data);
+    if (m.type === 'trade' || m.type === 'session') {
+      const seq = BigInt(m.event_seq);
+      if (seq !== last + 1n) {
+        console.error('业务序号不连续', '应收', String(last + 1n), '实收', m.event_seq);
+        conn.close();
+        return;
+      }
+      last = seq;
+    }
+    console.log(m);
+  };
+  conn.onclose = e => {
+    if (conn === ws) console.log('关闭码', e.code, '最后连续序号', String(last));
+  };
 };
 // 游标取有效快照的 as_of_seq（不写死 0：逐笔清理后 0 会得到 410）
-fetch(base + '/snapshot').then(r => r.json()).then(s => open(Number(s.as_of_seq)));
+const sync = async () => {
+  const res = await fetch(base + '/snapshot');
+  if (!res.ok) throw new Error(`快照读取失败：HTTP ${res.status}`);
+  const snapshot = await res.json();
+  open(snapshot.as_of_seq);
+};
+sync().catch(console.error);
 ```
 
 三点注意：
 
 - **页面地址要和脚本连的地址同源**。脚本先用 `fetch` 取快照、再连 WebSocket，两步都受同源限制。页面用 `http://localhost:8787` 打开而脚本连 `127.0.0.1`，或者页面是本地文件（地址栏是 `file://`）时，第一步的 `fetch` 就被浏览器按跨域拦下（控制台报 `Failed to fetch` 一类错误），走不到建立连接那一步。不带 Origin 的本地程序（如 `websocat`）不受这条限制。
 - **别在 https 页面的控制台连 `ws://`**，浏览器会按混合内容拦截。
-- **要单独验证跨域 WebSocket 握手**，先在 `127.0.0.1` 的同源页面等到成交，再执行 `ws.close()`，记下打印的最后连续序号。随即打开 `http://localhost:8787/readyz`，重新粘贴脚本。看到 `Failed to fetch` 后执行 `open()`，括号里手填刚才记下的数字。Chromium 控制台会显示握手 HTTP 403，脚本会打印关闭码 1006。如果先收到 409 或 410，回到同源页取一个更新的序号再试。
+- **要单独验证跨域 WebSocket 握手**，先在 `127.0.0.1` 的同源页面等到成交，再执行 `ws.close()`，记下打印的最后连续序号。随即打开 `http://localhost:8787/readyz`，重新粘贴脚本。看到 `Failed to fetch` 后执行 `open('实际序号')`，用引号包住刚才记下的十进制序号。Chromium 控制台会显示握手 HTTP 403，脚本会打印关闭码 1006。如果先收到 409 或 410，回到同源页取一个更新的序号再试。
 
-主动断线用 `ws.close()`；重连时执行 `open(last)`，把最后连续消费的业务序号填回去。连接每 5 秒发一次心跳（不占序号），长时间没有成交也能靠它确认连接是活的。心跳里的 `last_event_seq` 是当前进程最近一次提交的序号：进程刚启动、第一步提交前是 0，平时可能领先你实收的，都属正常；它只用来判活，续订游标始终用最后连续消费的业务序号。
+主动断线用 `ws.close()`。看到关闭日志后，执行 `open(last)` 从最后连续消费的业务序号重连。遇到跳号或重复时，脚本会断开连接并保留最后连续序号。看到关闭日志后，执行 `sync().catch(console.error)` 重新取快照并订阅。连接每 5 秒发一次心跳（不占序号），长时间没有成交也能靠它确认连接是活的。心跳里的 `last_event_seq` 是当前进程最近一次提交的序号：进程刚启动、第一步提交前是 0，平时可能领先你实收的，都属正常；它只用来判活，续订游标始终用最后连续消费的业务序号。
 
 连接后先收 `subscribed`（含 `replay_until_seq`），再收补发与实时业务事件。断开后用**最后连续消费的业务序号**重连续订；服务端返回 1013 关闭码时（可能是队列满或恢复断开，不依赖关闭文案判断），同样按最后连续序号重连。游标早于保留边界得到 410，需重新取快照再订阅；缺口超过 1024 得到 409，先用 `/events` 补历史。停止/重启期间：进程还在收请求时新订阅返回 503 `shutting_down`，属可重试错误，退避重试并以 `/readyz` 通过为恢复标志。
 
 ## 数据口径（重要）
 
-- **两类时间**：`event_time` 是模拟时钟（整秒，一个逻辑步推进模拟时间 1 秒）；`generated_at` 是服务器墙上时间（带毫秒小数），测延迟用它；心跳与 `/status` 里的 `server_time` 是同源墙钟，用于对时。研究计时用 `event_time` 和 `logical_tick`，不要解析 `generated_at` 的固定格式长度。
+- **时间字段**。`event_time` 是模拟时钟，每个逻辑步推进 1 秒。`generated_at` 是服务端在写入当步事件前采样的墙钟，当步事件共用该时间，对外显示毫秒。用它计算接收延迟时，结果包含事件写入、事务提交和分发。心跳与 `/status` 里的 `server_time` 是同源墙钟。研究模拟时间用 `event_time` 和 `logical_tick`。
 - **市场全天运行**，按北京时间零点切换模拟日，没有开盘、午休和收盘。不是每秒都有成交；单只标的几十秒没有成交是正常现象，不是停摆。
 - **空最新价**表示该标的尚未成交，参考快照里的参考价，不是停牌。
 - **翻页与追平**：`/events` 的 `has_more` 只表示查询窗口内还有下一页，不是追平信号；晚于已提交序号的 `until_seq` 返回 400。分页用返回的 `next_after_seq` 续读。
@@ -217,7 +242,7 @@ docker compose -f compose.full.yaml down
 docker compose -f compose.scale.yaml down
 ```
 
-集成测试需要 `DATABASE_URL` 与 `ADMIN_DATABASE_URL` 两个环境变量（compose 运行器已内置）；宿主直跑时一律加 `-count=1`。验收通过条件以各命令退出码为准。
+集成测试使用 `DATABASE_URL`。Compose 已配置专用 PostgreSQL 实例和 `voyage_test` 库。宿主直跑时使用同样隔离的实例和已创建的 `voyage_test`，连接角色须能创建测试 schema 并管理该库的连接。两步分包顺序见 PLAN，宿主直跑一律加 `-count=1`。验收以各命令退出码为准。
 
 ## 数据重建
 

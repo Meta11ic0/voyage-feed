@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"testing"
@@ -39,8 +40,15 @@ func TestBarsWindowIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	apiURL, err := url.Parse(dbURL)
+	if err != nil {
+		t.Fatal("invalid test database URL")
+	}
+	options := apiURL.Query()
+	options.Set("lock_timeout", "1s")
+	apiURL.RawQuery = options.Encode()
 	cfg := serveConfig{
-		DatabaseURL: dbURL, HTTPAddr: "127.0.0.1:0", MarketID: market,
+		DatabaseURL: apiURL.String(), HTTPAddr: "127.0.0.1:0", MarketID: market,
 		Dataset: testDataset(), Seed: 7, Start: &origin, Interval: 2 * time.Millisecond,
 		Probability: 10000, MaxMove: 20, Budget: 100000000000, Retention: 7, MaxClients: 8,
 		SendBuffer: 64 * 1024,
@@ -178,7 +186,11 @@ func TestBarsWindowIntegrity(t *testing.T) {
 
 	// 场景 e：默认 interval=1m（省略 interval）。to=10:03:30Z 非整分，上界扩到
 	// 10:04:00Z，10:00-10:03 四行均为种子原值；to=10:03:00Z 整分时 10:03 周期
-	// 起点被 [from,to) 过滤排除，只剩 3 行，与旧行为一致。
+	// 起点被 [from,to) 过滤排除，只剩 3 行。模拟时钟再前移两天，确保默认
+	// from 从请求的 to 计算，按当前模拟时间计算会误报 400。
+	if _, err := seed.Exec(ctx, `UPDATE market_instances SET logical_tick = 209100 WHERE market_id = $1`, market); err != nil {
+		t.Fatal(err)
+	}
 	minute1 := barExpect{start: "2026-11-18T10:00:00Z", end: "2026-11-18T10:01:00Z",
 		open: 100, high: 110, low: 95, close: 105, volume: 10, turnover: 1050, count: 3, complete: true}
 	minute2 := barExpect{start: "2026-11-18T10:01:00Z", end: "2026-11-18T10:02:00Z",
@@ -233,6 +245,20 @@ func TestBarsWindowIntegrity(t *testing.T) {
 	code, errBody = streamError(t, base+"?symbol="+symbolChr2+"&interval=1m&from=2026-11-18T00:00:00Z&to=2026-11-19T10:00:00Z")
 	if code != http.StatusBadRequest || asString(errBody["code"]) != "bad_range" {
 		t.Fatalf("2001 bars got (%d, %s)", code, asString(errBody["code"]))
+	}
+
+	// 锁住标的表，市场水位仍可读，只有之后的标的查询超时。
+	block, err := seed.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer block.Rollback(ctx)
+	if _, err := block.Exec(ctx, `LOCK TABLE instruments IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	code, errBody = streamError(t, base+"?symbol="+symbolChr1)
+	if code != http.StatusServiceUnavailable || asString(errBody["code"]) != "unavailable" {
+		t.Fatalf("locked instruments got (%d, %s)", code, asString(errBody["code"]))
 	}
 }
 

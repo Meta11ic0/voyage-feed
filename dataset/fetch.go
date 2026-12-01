@@ -122,25 +122,13 @@ func download(ctx context.Context, client *http.Client, url string, attempts int
 func validateFetched(name string, body []byte) error {
 	switch name {
 	case "characters":
-		rows, _, err := ParseCharacters(body)
-		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return fmt.Errorf("没有角色")
-		}
-		return nil
+		_, _, err := ParseCharacters(body)
+		return err
 	case "appearances":
 		return ValidateAppearanceStructure(body)
 	case "rankings":
-		rows, err := ParseRankings(body)
-		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return fmt.Errorf("没有全球人气条目")
-		}
-		return nil
+		_, err := ParseRankings(body)
+		return err
 	default:
 		return fmt.Errorf("未知来源")
 	}

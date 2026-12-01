@@ -67,6 +67,9 @@ func ParseCharacters(raw []byte) ([]character, []string, error) {
 	if err := json.Unmarshal([]byte(script.String()), &rows); err != nil {
 		return nil, nil, fmt.Errorf("角色目录 JSON 无法解析：%w", err)
 	}
+	if len(rows) == 0 {
+		return nil, nil, fmt.Errorf("角色目录没有角色")
+	}
 	out := make([]character, 0, len(rows))
 	notes := make([]string, 0)
 	for _, row := range rows {
@@ -228,6 +231,9 @@ func ParseAppearances(raw []byte, cutoff int) ([]appearanceRow, error) {
 		}
 		rows = append(rows, appearanceRow{Chapter: chapter, Name: rec[1], Type: rec[2]})
 	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("出场 CSV 没有记录")
+	}
 	if maxChapter < cutoff {
 		return nil, fmt.Errorf("出场 CSV 最大章节 %d 小于截止章 %d", maxChapter, cutoff)
 	}
@@ -274,6 +280,9 @@ func ParseRankings(raw []byte) ([]rankingRow, error) {
 		}
 	}
 	walk(doc, false)
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("没有全球人气条目")
+	}
 	for _, row := range rows {
 		if row.Rank < 1 {
 			return nil, fmt.Errorf("人气名次不合法：%s", row.Name)
@@ -283,35 +292,8 @@ func ParseRankings(raw []byte) ([]rankingRow, error) {
 }
 
 func ValidateAppearanceStructure(raw []byte) error {
-	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
-		return fmt.Errorf("出场 CSV 含有 BOM")
-	}
-	reader := csv.NewReader(bytes.NewReader(raw))
-	reader.FieldsPerRecord = -1
-	header, err := reader.Read()
-	if err != nil {
-		return fmt.Errorf("出场 CSV 无法读取表头：%w", err)
-	}
-	if len(header) != 3 || header[0] != "chapter" || header[1] != "name" || header[2] != "type" {
-		return fmt.Errorf("出场 CSV 表头必须是 chapter,name,type")
-	}
-	line := 1
-	for {
-		line++
-		rec, err := reader.Read()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("出场 CSV 第 %d 行无法读取：%w", line, err)
-		}
-		if len(rec) != 3 {
-			return fmt.Errorf("出场 CSV 第 %d 行列数不对", line)
-		}
-		if _, err := strconv.Atoi(rec[0]); err != nil {
-			return fmt.Errorf("出场 CSV 第 %d 行章节不是十进制整数", line)
-		}
-	}
+	_, err := ParseAppearances(raw, 0)
+	return err
 }
 
 func attr(n *html.Node, key string) (string, bool) {

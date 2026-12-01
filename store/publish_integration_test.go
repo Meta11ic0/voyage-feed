@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -20,29 +21,10 @@ import (
 
 func TestMigrateIdempotent(t *testing.T) {
 	appURL := os.Getenv("DATABASE_URL")
-	adminURL := os.Getenv("ADMIN_DATABASE_URL")
-	if !strings.Contains(appURL, "/voyage_test") {
-		t.Fatal("DATABASE_URL must target voyage_test")
+	if appURL == "" {
+		t.Fatal("DATABASE_URL is required")
 	}
 	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, adminURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close(ctx)
-	if _, err := admin.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'voyage_test' AND pid <> pg_backend_pid()`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec(ctx, `DROP DATABASE IF EXISTS voyage_test`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec(ctx, `CREATE DATABASE voyage_test`); err != nil {
-		t.Fatal(err)
-	}
-	if err := admin.Close(ctx); err != nil {
-		t.Fatal(err)
-	}
-
 	conn, err := pgx.Connect(ctx, appURL)
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +35,21 @@ func TestMigrateIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if name != "voyage_test" {
-		t.Fatalf("database %s", name)
+		t.Fatalf("DATABASE_URL must target voyage_test, got %q", name)
+	}
+	schema := pgx.Identifier{"migrate_test_" + rand.Text()}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(cleanupCtx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("remove migration test schema: %v", err)
+		}
+	}()
+	if _, err := conn.Exec(ctx, "SET search_path TO "+schema); err != nil {
+		t.Fatal(err)
 	}
 	if err := Migrate(ctx, conn); err != nil {
 		t.Fatal(err)

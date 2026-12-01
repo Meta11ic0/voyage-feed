@@ -92,8 +92,12 @@ func verifySmokeWithin(base, market string, stderr io.Writer, budget time.Durati
 		fmt.Fprintln(stderr, "status 读取失败。")
 		return 1
 	}
-	startSeq := asString(first["last_event_seq"])
-	startTick := asString(first["logical_tick"])
+	startTick, startSeq, ok := smokeWatermark(first)
+	if !ok {
+		fmt.Fprintln(stderr, "status 水位无效。")
+		return 1
+	}
+	tick, high := startTick, startSeq
 	var status map[string]any
 	for {
 		status, err = getJSON(ctx, base+"/v1/markets/"+market+"/status")
@@ -105,7 +109,17 @@ func verifySmokeWithin(base, market string, stderr io.Writer, budget time.Durati
 			fmt.Fprintln(stderr, "status 读取失败。")
 			return 1
 		}
-		if asString(status["last_event_seq"]) != startSeq && asString(status["logical_tick"]) != startTick {
+		nextTick, nextSeq, ok := smokeWatermark(status)
+		if !ok {
+			fmt.Fprintln(stderr, "status 水位无效。")
+			return 1
+		}
+		if nextTick < tick || nextSeq < high {
+			fmt.Fprintln(stderr, "status 水位回退。")
+			return 1
+		}
+		tick, high = nextTick, nextSeq
+		if tick > startTick && high > startSeq {
 			break
 		}
 		if ctx.Err() != nil {
@@ -119,8 +133,8 @@ func verifySmokeWithin(base, market string, stderr io.Writer, budget time.Durati
 		fmt.Fprintln(stderr, "snapshot 读取失败。")
 		return 1
 	}
-	if _, err := getJSON(ctx, base+"/v1/markets/"+market+"/events?after_seq=0&limit=5"); err != nil {
-		fmt.Fprintln(stderr, "events 读取失败。")
+	if err := smokeHistory(ctx, base+"/v1/markets/"+market+"/events", status["first_retained_seq"]); err != nil {
+		fmt.Fprintf(stderr, "events 读取失败：%v。\n", err)
 		return 1
 	}
 	if _, err := getJSON(ctx, base+"/v1/markets/"+market+"/sectors"); err != nil {
@@ -208,8 +222,30 @@ func verifySmokeWithin(base, market string, stderr io.Writer, budget time.Durati
 		fmt.Fprintln(stderr, "generated_at 小数不足三位。")
 		return 1
 	}
-	fmt.Fprintf(stderr, "smoke 通过 tick=%s seq=%s 首条=%s 重连=%d 对照=trade\n", asString(status["logical_tick"]), asString(status["last_event_seq"]), asString(events[0]["event_seq"]), gotN)
+	fmt.Fprintf(stderr, "smoke 通过 tick=%d seq=%d 首条=%s 重连=%d 对照=trade\n", tick, high, asString(events[0]["event_seq"]), gotN)
 	return 0
+}
+
+func smokeWatermark(status map[string]any) (tick, seq int64, ok bool) {
+	tick, tickErr := strconv.ParseInt(asString(status["logical_tick"]), 10, 64)
+	seq, seqErr := strconv.ParseInt(asString(status["last_event_seq"]), 10, 64)
+	return tick, seq, tickErr == nil && seqErr == nil && tick >= 0 && seq >= 0
+}
+
+func smokeHistory(ctx context.Context, url string, retainedValue any) error {
+	retained, err := strconv.ParseInt(asString(retainedValue), 10, 64)
+	if err != nil || retained < 1 {
+		return errors.New("保留水位无效")
+	}
+	const maxAttempts = 4
+	for attempt := 1; ; attempt++ {
+		_, err := getJSON(ctx, fmt.Sprintf("%s?after_seq=%d&limit=5", url, retained-1))
+		var expired *expiredHistoryCursor
+		if attempt == maxAttempts || !errors.As(err, &expired) || expired.retained <= retained {
+			return err
+		}
+		retained = expired.retained
+	}
 }
 
 type scaleOptions struct {
@@ -668,6 +704,14 @@ func percentile(values []float64, p float64) float64 {
 	return sorted[index]
 }
 
+type expiredHistoryCursor struct {
+	retained int64
+}
+
+func (e *expiredHistoryCursor) Error() string {
+	return fmt.Sprintf("保留水位已推进到 %d", e.retained)
+}
+
 func getJSON(ctx context.Context, url string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -678,6 +722,20 @@ func getJSON(ctx context.Context, url string) (map[string]any, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		var body struct {
+			Error struct {
+				Code    string            `json:"code"`
+				Details map[string]string `json:"details"`
+			} `json:"error"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Error.Code == "cursor_expired" {
+			retained, err := strconv.ParseInt(body.Error.Details["first_retained_seq"], 10, 64)
+			if err == nil && retained > 0 {
+				return nil, &expiredHistoryCursor{retained: retained}
+			}
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}

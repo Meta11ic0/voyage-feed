@@ -114,6 +114,63 @@ func TestBuildCases(t *testing.T) {
 	}
 }
 
+func TestRejectEmptySources(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		input  []byte
+		change func(*BuildInput, []byte)
+		reason string
+	}{
+		{"characters", characterHTML("[]"), func(in *BuildInput, raw []byte) { in.Characters = raw }, "没有角色"},
+		{"appearances", []byte("chapter,name,type\n"), func(in *BuildInput, raw []byte) { in.Appearances = raw }, "没有记录"},
+		{"rankings", []byte("<html>维护中</html>"), func(in *BuildInput, raw []byte) { in.Rankings = raw }, "没有全球人气条目"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := devInput(t)
+			tc.change(&in, tc.input)
+			if _, _, err := Build(in); err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("build error %v, want %q", err, tc.reason)
+			}
+			if err := validateFetched(tc.name, tc.input); err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("fetch validation error %v, want %q", err, tc.reason)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsEmptyRelease(t *testing.T) {
+	in := devInput(t)
+	in.Characters = characterHTML(`[{"name":"迟到","chr_id":"chr:1","first_appearance":"第99章"}]`)
+	in.Overrides = []byte("{}")
+	if _, _, err := Build(in); err == nil || !strings.Contains(err.Error(), "没有可发布的标的") {
+		t.Fatalf("build error %v, want empty release error", err)
+	}
+}
+
+func TestBuildValidatesSourceManifest(t *testing.T) {
+	in := devInput(t)
+	checked := strings.Replace(manifest, `"name":"characters"`, `"name":"characters","sha256":"`+shaHex(in.Characters)+`"`, 1)
+	in.SourceManifest = []byte(checked)
+	if _, _, err := Build(in); err != nil {
+		t.Fatalf("matching fingerprint: %v", err)
+	}
+	for _, tc := range []struct {
+		name, manifest, reason string
+	}{
+		{"fingerprint mismatch", strings.Replace(checked, shaHex(in.Characters), strings.Repeat("0", 64), 1), "SHA-256 与输入文件不符"},
+		{"invalid time", strings.Replace(checked, "2026-11-18T00:00:00Z", "invalid", 1), "不是 RFC3339 时间"},
+		{"duplicate name", strings.Replace(checked, `"name":"rankings"`, `"name":"characters"`, 1), "重复登记 characters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := in
+			in.SourceManifest = []byte(tc.manifest)
+			if _, _, err := Build(in); err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("build error %v, want %q", err, tc.reason)
+			}
+		})
+	}
+}
+
 func TestMissingChapterAndAliasDoNotInventRank(t *testing.T) {
 	in := BuildInput{
 		Characters: characterHTML(`[

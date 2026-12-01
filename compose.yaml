@@ -76,7 +76,6 @@ services:
     environment:
       GOPROXY: "off"
       DATABASE_URL: postgres://voyage:${POSTGRES_PASSWORD:-voyage-dev}@test-db:5432/voyage_test?sslmode=disable
-      ADMIN_DATABASE_URL: postgres://voyage:${POSTGRES_PASSWORD:-voyage-dev}@test-db:5432/postgres?sslmode=disable
     depends_on:
       test-db:
         condition: service_healthy

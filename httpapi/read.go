@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"sort"
@@ -303,7 +304,6 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	to := head.EventTime.Add(time.Second)
-	from := to.Add(-24 * time.Hour)
 	if raw := query.Get("to"); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
@@ -312,6 +312,7 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 		}
 		to = parsed
 	}
+	from := to.Add(-24 * time.Hour)
 	if raw := query.Get("from"); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
@@ -326,8 +327,12 @@ func (s *Server) bars(w http.ResponseWriter, r *http.Request) {
 	}
 	var instrument string
 	err = tx.QueryRow(r.Context(), `SELECT instrument_id FROM instruments WHERE market_id = $1 AND symbol = $2`, s.MarketID, symbol).Scan(&instrument)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not_found", "标的不存在", nil)
+		return
+	}
+	if err != nil {
+		s.failDB(w, r, err)
 		return
 	}
 	// 查询上界扩展到 to 所在周期的结束点，保证聚合周期内分钟线完整；
