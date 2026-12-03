@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +28,13 @@ type scaleClient struct {
 }
 
 // 仅豁免验收器已经标记完成且明确由自身取消引发的错误。
+// 库在上下文取消时会关闭连接：读者正阻塞在读上时得到 context.Canceled，处在两次读之间时下一次 Read 得到 net.ErrClosed，
+// 两者都是自身取消的表现；对端断开给出的是关闭帧错误或 EOF，不在豁免之列。
 func (c *scaleClient) recordReadError(ctx context.Context, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.complete && errors.Is(err, context.Canceled) && ctx.Err() != nil {
+	ownCancel := errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed)
+	if c.complete && ownCancel && ctx.Err() != nil {
 		return
 	}
 	c.err = err

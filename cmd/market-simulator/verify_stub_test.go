@@ -377,6 +377,23 @@ func (s *feedStub) writeMetrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(b.String()))
 		return
 	}
+	if s.mode == "scale-pollhist" && n > 2 {
+		// 追平轮询的响应带一份更大的直方图（计数落在 0.25 桶）：写入 p95 必须仍取窗口末那一次抓取。
+		var poll strings.Builder
+		for _, bound := range []string{"0.01", "0.025", "0.05", "0.1"} {
+			poll.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} 0\n")
+		}
+		for _, bound := range []string{"0.25", "0.5", "1", "2", "+Inf"} {
+			poll.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} 100\n")
+		}
+		poll.WriteString("market_tick_commit_seconds_count 100\n")
+		s.writeGauge(&poll, n)
+		for _, name := range scaleTables {
+			poll.WriteString("market_db_table_bytes{table=\"" + name + "\"} 4096\n")
+		}
+		_, _ = io.WriteString(w, poll.String())
+		return
+	}
 	for _, bound := range []string{"0.01", "0.025", "0.05"} {
 		b.WriteString("market_tick_commit_seconds_bucket{le=\"" + bound + "\"} 0\n")
 	}
@@ -402,6 +419,13 @@ func (s *feedStub) writeGauge(b *strings.Builder, n int) {
 	case "scale-nocatch":
 		// 窗口后已发送水位始终落后：追平必然超时。
 		dispatched = "20"
+	case "scale-pollhist":
+		// 窗口末已发送落后 10，迫使进入追平轮询；第 3 次读取起已发送到达目标 40。
+		if n > 2 {
+			committed, dispatched = "50", "40"
+		} else {
+			committed, dispatched = "40", "30"
+		}
 	case "scale-rising":
 		// 窗口末已发送落后 10，须进入追平轮询；此后每次读取已提交再涨 10，已发送停在窗口末的已提交 40。
 		if n > 2 {
@@ -672,6 +696,16 @@ func TestScaleStubCatchTargetFixed(t *testing.T) {
 	stub.mu.Unlock()
 	if hits != 3 {
 		t.Fatalf("指标读取 %d 次，应为起点、窗口末与一次追平轮询。stderr：%s", hits, stderr)
+	}
+}
+
+// 写入 p95 取窗口末那一次抓取的直方图：追平轮询的响应即使带更大的直方图，也不能替换它。
+func TestScaleStubWriteP95FromEndScrape(t *testing.T) {
+	code, stderr := runStub(t, "scale-pollhist", func(base string, out io.Writer) int {
+		return verifyScaleRun(base, "stub", out, scaleOptions{window: stubWindow, clients: 1, catch: stubCatch})
+	})
+	if code != 0 || !strings.Contains(stderr, "写入p95上限=0.100s") {
+		t.Fatalf("写入 p95 没有取窗口末的抓取（退出码 %d）：%s", code, stderr)
 	}
 }
 

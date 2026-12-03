@@ -31,6 +31,8 @@ type scaleScenario struct {
 	startScrape, endScrape time.Time
 	metricsBeforeReady     bool
 	started, ended         chan struct{}
+	gapAfterEndScrape      bool
+	gapBeforeAllSubscribed bool
 }
 
 func newScaleScenario(mode string, clients int, window time.Duration) *scaleScenario {
@@ -92,7 +94,7 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 	s.connected++
 	s.mu.Unlock()
 	// 第二路的确认延迟，第一路必须保持预热消费，不能开始计量窗口。
-	if (s.mode == "slow_handshake" || s.mode == "warmup_old_stamp") && index == 1 {
+	if (s.mode == "slow_handshake" || s.mode == "warmup_old_stamp" || s.mode == "warmup_gap") && index == 1 {
 		timer := time.NewTimer(120 * time.Millisecond)
 		defer timer.Stop()
 		select {
@@ -137,15 +139,43 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
+	if s.mode != "warmup_old_stamp" && s.mode != "warmup_gap" {
+		// 其余模式等起点抓取完成、窗口即将开始时再发首帧，保证帧落在正式窗口内；
+		// 两个预热类用例相反，帧必须出现在全路确认之前。
+		select {
+		case <-s.started:
+		case <-readDone:
+			return
+		}
+	}
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for seq := int64(2); seq <= 75; seq++ {
-		if (s.mode == "client_lags" && index == s.clients-1 || s.mode == "catch_timeout") && seq == 12 {
+		if s.mode == "warmup_gap" && index == 0 && seq == 6 {
+			// 预热阶段第 5 帧跳号：应收 6，实发 7。此时第二路还没有确认订阅。
+			s.mu.Lock()
+			s.gapBeforeAllSubscribed = s.subscribed < s.clients
+			s.mu.Unlock()
+			seq++
+		}
+		if s.mode == "catch_gap" && seq == 12 {
+			// 追平阶段跳号：等结束抓取完成之后，应收 12，实发 13。
+			select {
+			case <-s.ended:
+			case <-readDone:
+				return
+			}
+			s.mu.Lock()
+			s.gapAfterEndScrape = !s.endScrape.IsZero() && time.Now().After(s.endScrape)
+			s.mu.Unlock()
+			seq++
+		}
+		if (s.mode == "client_lags" && index == s.clients-1 || s.mode == "catch_timeout") && seq == 45 {
 			<-readDone
 			return
 		}
 		inCatch := false
-		if s.mode == "catch_success" && seq == 12 {
+		if s.mode == "catch_success" && seq == 45 {
 			select {
 			case <-s.ended:
 				inCatch = true
@@ -153,7 +183,7 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if s.mode == "catch_success" && seq >= 12 {
+		if s.mode == "catch_success" && seq >= 45 {
 			inCatch = true
 		}
 		if s.mode == "fixed_target" && seq == 51 {
@@ -242,6 +272,34 @@ func TestScaleWindowCatchAndFixedTarget(t *testing.T) {
 		})
 	}
 }
+
+// 序号连续性覆盖预热、窗口和追平三个阶段。首条与窗口内的缺号已有用例，这里补预热阶段和追平阶段。
+func TestScaleWindowRejectsWarmupAndCatchGaps(t *testing.T) {
+	t.Run("预热阶段非首条缺号", func(t *testing.T) {
+		scenario, code, out, _ := runScaleScenario(t, "warmup_gap", 2, 200*time.Millisecond, 300*time.Millisecond)
+		// 两路并发拨号，先被接受的可能是任何一路，所以不按路号断言。
+		if code == 0 || !strings.Contains(out, "序号不连续。") || strings.Contains(out, "首条") {
+			t.Fatalf("预热阶段缺号未判失败: %d %s", code, out)
+		}
+		scenario.mu.Lock()
+		defer scenario.mu.Unlock()
+		if !scenario.gapBeforeAllSubscribed {
+			t.Fatalf("缺号没有发生在第二路确认之前: %s", out)
+		}
+	})
+	t.Run("追平阶段缺号", func(t *testing.T) {
+		scenario, code, out, _ := runScaleScenario(t, "catch_gap", 2, 200*time.Millisecond, 300*time.Millisecond)
+		if code == 0 || !strings.Contains(out, "序号不连续。") || strings.Contains(out, "首条") {
+			t.Fatalf("追平阶段缺号未判失败: %d %s", code, out)
+		}
+		scenario.mu.Lock()
+		defer scenario.mu.Unlock()
+		if !scenario.gapAfterEndScrape {
+			t.Fatalf("缺号没有发生在结束抓取之后: %s", out)
+		}
+	})
+}
+
 func TestScaleWindowEndScrapeSharesCatchDeadline(t *testing.T) {
 	_, code, out, elapsed := runScaleScenario(t, "end_scrape_hang", 1, 150*time.Millisecond, 150*time.Millisecond)
 	if code == 0 || !strings.Contains(out, "metrics 读取失败。") {
