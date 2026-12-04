@@ -7,12 +7,29 @@ import (
 )
 
 func histogramText() string {
+	return histogramTextWithCount(10)
+}
+
+// histogramTextWithCount 生成计数为 n 的合法提交直方图，所有样本落在最小的桶里。
+func histogramTextWithCount(n uint64) string {
 	var b strings.Builder
 	for _, bound := range []string{"0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2", "+Inf"} {
-		fmt.Fprintf(&b, "market_tick_commit_seconds_bucket{le=%q} 10\n", bound)
+		fmt.Fprintf(&b, "market_tick_commit_seconds_bucket{le=%q} %d\n", bound, n)
 	}
-	b.WriteString("market_tick_commit_seconds_count 10\n")
+	fmt.Fprintf(&b, "market_tick_commit_seconds_count %d\n", n)
 	return b.String()
+}
+
+// stubCounters 是压测判据 C2 要读的两行计数，健康桩都是 0。
+const stubCounters = "market_stream_disconnects_total 0\nmarket_db_errors_total 0\n"
+
+// stubCommitCount 给出健康桩第 n 次 /metrics（从 1 起）的提交计数：第 1 次为 0，
+// 窗口里有提交，追平后的宽限里每次读取再前进 10，判据 C1 与 C5 都能看到前进。
+func stubCommitCount(n int) uint64 {
+	if n <= 1 {
+		return 0
+	}
+	return uint64(10 * (n - 1))
 }
 func histogramCorruption(mode, text string) string {
 	const first = "market_tick_commit_seconds_bucket{le=\"0.01\"} "
@@ -75,17 +92,17 @@ func TestParseHistRequiresCompleteCumulativeSnapshot(t *testing.T) {
 	}
 }
 func TestHistWindowRejectsChangedBoundsAndNonCumulativeDeltas(t *testing.T) {
-	start := histSnap{bounds: append([]float64(nil), commitHistBounds[:]...), counts: []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9}, count: 9}
-	end := histSnap{bounds: append([]float64(nil), commitHistBounds[:]...), counts: []uint64{3, 3, 4, 5, 6, 7, 8, 9, 10}, count: 10}
+	start := histSnap{Bounds: append([]float64(nil), commitHistBounds[:]...), Counts: []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9}, Count: 9}
+	end := histSnap{Bounds: append([]float64(nil), commitHistBounds[:]...), Counts: []uint64{3, 3, 4, 5, 6, 7, 8, 9, 10}, Count: 10}
 	if _, _, kind := histWindow(start, end); kind != "restart" {
 		t.Fatalf("非累计差值 %s", kind)
 	}
-	end.bounds[4] = 0.2
+	end.Bounds[4] = 0.2
 	if _, _, kind := histWindow(start, end); kind != "missing" {
 		t.Fatalf("同长度变界 %s", kind)
 	}
-	end.bounds = append([]float64(nil), commitHistBounds[:]...)
-	end.count = 11
+	end.Bounds = append([]float64(nil), commitHistBounds[:]...)
+	end.Count = 11
 	if _, _, kind := histWindow(start, end); kind != "missing" {
 		t.Fatalf("count与Inf不一致 %s", kind)
 	}

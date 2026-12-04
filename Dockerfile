@@ -9,6 +9,7 @@ COPY dataset ./dataset
 COPY engine ./engine
 COPY store ./store
 COPY httpapi ./httpapi
+COPY internal ./internal
 COPY stream ./stream
 COPY data/dev.json ./data/dev.json
 COPY data/scale.json ./data/scale.json

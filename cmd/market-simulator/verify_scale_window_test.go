@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ type scaleScenario struct {
 	hits                   int
 	lastReady              time.Time
 	startScrape, endScrape time.Time
+	startDone              time.Time // 起点抓取返回的时刻；只有抓取变慢的两个模式有值
+	sentBefore, sentIn     int       // 起点抓取返回之前、返回之后到结束抓取之前发出的帧数
 	metricsBeforeReady     bool
 	started, ended         chan struct{}
 	gapAfterEndScrape      bool
@@ -43,7 +46,7 @@ func (s *scaleScenario) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/readyz":
 		w.WriteHeader(200)
 	case strings.HasSuffix(r.URL.Path, "/status"):
-		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1"})
+		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1", "state": "running"})
 	case r.URL.Path == "/metrics":
 		s.mu.Lock()
 		s.hits++
@@ -58,14 +61,24 @@ func (s *scaleScenario) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			close(s.ended)
 		}
 		s.mu.Unlock()
+		if hit == 1 && (s.mode == "start_scrape_delay" || s.mode == "warmup_only") {
+			// 起点抓取晚 300 毫秒才返回；这期间流照常发帧，帧都落在预热阶段，不能算进窗口（T0 是抓取完成的时刻）。
+			timer := time.NewTimer(300 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				return
+			}
+			s.mu.Lock()
+			s.startDone = time.Now()
+			s.mu.Unlock()
+		}
 		if hit == 2 && s.mode == "end_scrape_hang" {
 			<-r.Context().Done()
 			return
 		}
-		text := histogramText()
-		if hit == 1 {
-			text = strings.ReplaceAll(text, " 10\n", " 0\n")
-		}
+		text := histogramTextWithCount(stubCommitCount(hit)) + stubCounters
 		committed, dispatched := 50, 50
 		if s.mode == "fixed_target" && hit == 2 {
 			dispatched = 40
@@ -120,7 +133,11 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 	s.subscribed++
 	s.lastReady = time.Now()
 	s.mu.Unlock()
-	if !write(map[string]any{"type": "subscribed", "market_id": "stub", "replay_until_seq": "1"}) {
+	replayUntil := "1"
+	if s.mode == "replay_low" {
+		replayUntil = "0" // 小于开跑前读到的游标 1
+	}
+	if !write(map[string]any{"type": "subscribed", "market_id": "stub", "replay_until_seq": replayUntil}) {
 		return
 	}
 	if s.mode == "tail_eof" {
@@ -150,7 +167,24 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
-	for seq := int64(2); seq <= 75; seq++ {
+	limit := int64(75)
+	switch s.mode {
+	case "start_scrape_delay":
+		limit = 1000 // 窗口 0.5 秒要 250 帧上下，75 帧不够
+	case "warmup_only":
+		limit = 101 // 100 帧在 300 毫秒的抓取期间全部发完，窗口里一条都没有
+	}
+	for seq := int64(2); seq <= limit; seq++ {
+		if s.mode == "start_scrape_delay" || s.mode == "warmup_only" {
+			s.mu.Lock()
+			switch {
+			case s.startDone.IsZero():
+				s.sentBefore++
+			case s.endScrape.IsZero():
+				s.sentIn++
+			}
+			s.mu.Unlock()
+		}
 		if s.mode == "warmup_gap" && index == 0 && seq == 6 {
 			// 预热阶段第 5 帧跳号：应收 6，实发 7。此时第二路还没有确认订阅。
 			s.mu.Lock()
@@ -226,7 +260,7 @@ func runScaleScenario(t *testing.T, mode string, clients int, window, catch time
 	defer srv.Close()
 	var out strings.Builder
 	start := time.Now()
-	code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{window: window, clients: clients, catch: catch})
+	code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{window: window, clients: clients, catch: catch, grace: 500 * time.Millisecond})
 	return scenario, code, out.String(), time.Since(start)
 }
 func TestScaleWindowBeginsAfterAllSubscribed(t *testing.T) {
@@ -268,6 +302,10 @@ func TestScaleWindowCatchAndFixedTarget(t *testing.T) {
 			}
 			if mode == "fixed_target" && !strings.Contains(out, "目标=50") {
 				t.Fatalf("终点目标漂移: %s", out)
+			}
+			// 追平轮询把服务端的已发送水位更新到目标；这一行不能停在结束抓取时的旧值（R-09b 遗留的缺口 M32）。
+			if mode == "fixed_target" && !strings.Contains(out, "scale 服务端 目标=50 最终已发送=50 水位差=0") {
+				t.Fatalf("服务端行的最终已发送没有随轮询更新: %s", out)
 			}
 		})
 	}
@@ -349,4 +387,77 @@ func TestScaleWindowWarmupLatencyExcluded(t *testing.T) {
 	if scenario.metricsBeforeReady || scenario.endScrape.Sub(scenario.lastReady) < 200*time.Millisecond {
 		t.Fatalf("全路屏障或正式窗口不足: %s", out)
 	}
+}
+
+// 起点抓取晚 300 毫秒才返回（R-09b 遗留的缺口 M14）：T0 是抓取完成的时刻。这期间流照常发帧，
+// 帧不能算进窗口；偏移行如实印出起点抓取的偏移。窗口内事件数对照桩自己记的「抓取返回之后发出」的帧数。
+func TestScaleWindowStartsAfterStartScrapeDone(t *testing.T) {
+	scenario, code, out, _ := runScaleScenario(t, "start_scrape_delay", 1, 500*time.Millisecond, 300*time.Millisecond)
+	scenario.mu.Lock()
+	before, inWindow := scenario.sentBefore, scenario.sentIn
+	scenario.mu.Unlock()
+	if code != 0 {
+		t.Fatalf("起点抓取变慢不应判失败: %d %s", code, out)
+	}
+	parts := regexp.MustCompile(`起点=\[(-?[\d.]+),0\]s`).FindStringSubmatch(out)
+	if parts == nil {
+		t.Fatalf("缺抓取偏移行: %s", out)
+	}
+	if offset, _ := strconv.ParseFloat(parts[1], 64); offset > -0.25 {
+		t.Fatalf("T0 应是起点抓取完成的时刻，起点抓取的偏移却读成 %.3f 秒: %s", offset, out)
+	}
+	if before < 50 {
+		t.Fatalf("桩在抓取期间只发了 %d 帧，这一例分不出 T0 取在哪里", before)
+	}
+	got := eventCountOf(t, lineStarting(out, "scale 客户端 1 实收="))
+	if inWindow-got > 5 || got-inWindow > 5 {
+		t.Fatalf("窗口内事件 %d 条，桩在 T0 之后发出 %d 条（抓取期间另有 %d 条）: %s", got, inWindow, before, out)
+	}
+}
+
+// 预热阶段的帧不能算进窗口内事件数（R-09b 遗留的缺口 M17）：帧全部发在起点抓取返回之前，
+// 窗口里一条都没有，必须判失败。
+func TestScaleWindowIgnoresWarmupFramesInEventCount(t *testing.T) {
+	scenario, code, out, _ := runScaleScenario(t, "warmup_only", 1, 300*time.Millisecond, 300*time.Millisecond)
+	scenario.mu.Lock()
+	before, inWindow := scenario.sentBefore, scenario.sentIn
+	scenario.mu.Unlock()
+	if code == 0 || !strings.Contains(out, "压测期间没有事件。") {
+		t.Fatalf("预热帧被算进了窗口内事件数（窗口内 %d 条、预热 %d 条）: %d %s", inWindow, before, code, out)
+	}
+	if before < 50 || inWindow != 0 {
+		t.Fatalf("桩没有把帧都发在预热阶段: 预热 %d、窗口内 %d", before, inWindow)
+	}
+}
+
+// subscribed 的回放水位小于开跑前读到的游标，必须判失败（R-09b 遗留的缺口 M16）。
+func TestScaleWindowRejectsLowReplayWatermark(t *testing.T) {
+	_, code, out, _ := runScaleScenario(t, "replay_low", 1, 200*time.Millisecond, 250*time.Millisecond)
+	if code == 0 || !strings.Contains(out, "订阅 1 失败：subscribed 回放水位无效。") {
+		t.Fatalf("回放水位低于游标未判失败: %d %s", code, out)
+	}
+}
+
+func lineStarting(out, prefix string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
+}
+
+// eventCountOf 读出逐路汇总行末尾「事件=N」的 N。
+func eventCountOf(t *testing.T, line string) int {
+	t.Helper()
+	mark := "事件="
+	i := strings.LastIndex(line, mark)
+	if i < 0 {
+		t.Fatalf("汇总行缺事件数：%s", line)
+	}
+	n, err := strconv.Atoi(line[i+len(mark):])
+	if err != nil {
+		t.Fatalf("汇总行的事件数读不出：%s", line)
+	}
+	return n
 }

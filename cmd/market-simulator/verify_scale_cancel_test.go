@@ -130,19 +130,16 @@ func (s *backlogStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/readyz":
 		w.WriteHeader(http.StatusOK)
 	case strings.HasSuffix(r.URL.Path, "/status"):
-		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1"})
+		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1", "state": "running"})
 	case r.URL.Path == "/metrics":
 		s.mu.Lock()
 		s.hits++
-		if s.hits == 2 {
+		hit := s.hits
+		if hit == 2 {
 			close(s.ended)
 		}
 		s.mu.Unlock()
-		text := histogramText()
-		if s.hits == 1 {
-			text = strings.ReplaceAll(text, " 10\n", " 0\n")
-		}
-		fmt.Fprint(w, text)
+		fmt.Fprint(w, histogramTextWithCount(stubCommitCount(hit))+stubCounters)
 		fmt.Fprintf(w, "market_event_last_committed %d\nmarket_event_last_dispatched %d\n", s.target, s.target)
 		for _, name := range scaleTables {
 			fmt.Fprintf(w, "market_db_table_bytes{table=%q} 1\n", name)
@@ -208,7 +205,7 @@ func TestScaleWindowBacklogOwnCancelIsNotFailure(t *testing.T) {
 		stub := &backlogStub{ended: make(chan struct{}), target: 100, burst: 80}
 		srv := httptest.NewServer(stub)
 		var out strings.Builder
-		code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{window: 100 * time.Millisecond, catch: 2 * time.Second, clients: 1})
+		code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{grace: stubGrace, window: 100 * time.Millisecond, catch: 2 * time.Second, clients: 1})
 		srv.Close()
 		stub.mu.Lock()
 		sent := stub.sent
@@ -237,7 +234,7 @@ func (s *closeAfterTargetStub) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	case r.URL.Path == "/readyz":
 		w.WriteHeader(http.StatusOK)
 	case strings.HasSuffix(r.URL.Path, "/status"):
-		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1"})
+		writeStubJSON(w, map[string]any{"last_event_seq": "1", "logical_tick": "1", "state": "running"})
 	case r.URL.Path == "/metrics":
 		s.mu.Lock()
 		s.hits++
@@ -249,11 +246,7 @@ func (s *closeAfterTargetStub) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		if hit == 2 {
 			<-s.closed
 		}
-		text := histogramText()
-		if hit == 1 {
-			text = strings.ReplaceAll(text, " 10\n", " 0\n")
-		}
-		fmt.Fprint(w, text)
+		fmt.Fprint(w, histogramTextWithCount(stubCommitCount(hit))+stubCounters)
 		fmt.Fprintf(w, "market_event_last_committed %d\nmarket_event_last_dispatched %d\n", s.target, s.target)
 		for _, name := range scaleTables {
 			fmt.Fprintf(w, "market_db_table_bytes{table=%q} 1\n", name)
@@ -301,7 +294,7 @@ func TestScaleWindowPeerCloseAfterTargetStillFails(t *testing.T) {
 		stub := &closeAfterTargetStub{target: 40, closed: make(chan struct{}), started: make(chan struct{})}
 		srv := httptest.NewServer(stub)
 		var out strings.Builder
-		code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{window: 100 * time.Millisecond, catch: time.Second, clients: 1})
+		code := verifyScaleRun(srv.URL, "stub", &out, scaleOptions{grace: stubGrace, window: 100 * time.Millisecond, catch: time.Second, clients: 1})
 		srv.Close()
 		// 同时要求输出里有「订阅失败」，避免因为别的原因退出非零而假通过。
 		if code == 0 || !strings.Contains(out.String(), "订阅 1 失败") {

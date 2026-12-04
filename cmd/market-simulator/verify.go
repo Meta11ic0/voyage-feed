@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"voyage-feed/internal/metricsread"
+
 	"github.com/coder/websocket"
 )
 
@@ -225,12 +227,6 @@ func verifySmokeWithin(base, market string, stderr io.Writer, budget time.Durati
 	return 0
 }
 
-func smokeWatermark(status map[string]any) (tick, seq int64, ok bool) {
-	tick, tickErr := strconv.ParseInt(asString(status["logical_tick"]), 10, 64)
-	seq, seqErr := strconv.ParseInt(asString(status["last_event_seq"]), 10, 64)
-	return tick, seq, tickErr == nil && seqErr == nil && tick >= 0 && seq >= 0
-}
-
 func smokeHistory(ctx context.Context, url string, retainedValue any) error {
 	retained, err := strconv.ParseInt(asString(retainedValue), 10, 64)
 	if err != nil || retained < 1 {
@@ -245,12 +241,6 @@ func smokeHistory(ctx context.Context, url string, retainedValue any) error {
 		}
 		retained = expired.retained
 	}
-}
-
-type scaleOptions struct {
-	window  time.Duration
-	clients int
-	catch   time.Duration
 }
 
 func verifyScale(base, market string, stderr io.Writer) int {
@@ -276,168 +266,31 @@ func containerHardware() string {
 		cgroup = strings.TrimSpace(string(raw))
 		break
 	}
-	return fmt.Sprintf("视角=容器 nproc=%d mem_total=%s cgroup_memory=%s", runtime.NumCPU(), mem, cgroup)
+	// 视角如实写：验收器平时在行情容器里跑，真实负例 N4 在主机上跑；容器里才有 /.dockerenv。
+	view := "主机"
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		view = "容器"
+	}
+	return fmt.Sprintf("视角=%s nproc=%d mem_total=%s cgroup_memory=%s", view, runtime.NumCPU(), mem, cgroup)
 }
 
-var commitHistBounds = [...]float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, math.Inf(1)}
+// 解析 /metrics 与 /status 的代码在 internal/metricsread，httpapi 的契约测试读的是同一个包。
+var commitHistBounds = metricsread.Bounds
 
-type histSnap struct {
-	bounds []float64
-	counts []uint64
-	count  uint64
-}
+type histSnap = metricsread.Histogram
 
-func histCount(text string) (uint64, bool) {
-	if text == "" {
-		return 0, false
-	}
-	for _, c := range text {
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-	}
-	count, err := strconv.ParseUint(text, 10, 64)
-	return count, err == nil
+func histCount(text string) (uint64, bool)   { return metricsread.Digits(text) }
+func validHist(snap histSnap) bool           { return snap.Valid() }
+func parseHist(body string) (histSnap, bool) { return metricsread.ParseHistogram(body) }
+func histWindow(start, end histSnap) (float64, uint64, string) {
+	return metricsread.Window(start, end)
 }
-func validHist(snap histSnap) bool {
-	if len(snap.bounds) != len(commitHistBounds) || len(snap.counts) != len(commitHistBounds) {
-		return false
-	}
-	for i, bound := range snap.bounds {
-		if bound != commitHistBounds[i] || i > 0 && snap.counts[i] < snap.counts[i-1] {
-			return false
-		}
-	}
-	return snap.count == snap.counts[len(snap.counts)-1]
+func gaugePair(body string) (int64, int64, bool)   { return metricsread.Gauges(body) }
+func parseTableBytes(body string) map[string]int64 { return metricsread.TableBytes(body) }
+func smokeWatermark(status map[string]any) (int64, int64, bool) {
+	return metricsread.Watermark(status)
 }
-func parseHist(body string) (histSnap, bool) {
-	var snap histSnap
-	seenCount := false
-	const prefix = "market_tick_commit_seconds_bucket{le=\""
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, "market_tick_commit_seconds_count") {
-			fields := strings.Fields(line)
-			if seenCount || len(fields) != 2 || fields[0] != "market_tick_commit_seconds_count" {
-				return snap, false
-			}
-			count, ok := histCount(fields[1])
-			if !ok {
-				return snap, false
-			}
-			snap.count = count
-			seenCount = true
-			continue
-		}
-		if !strings.HasPrefix(line, "market_tick_commit_seconds_bucket") {
-			continue
-		}
-		if !strings.HasPrefix(line, prefix) {
-			return snap, false
-		}
-		parts := strings.SplitN(strings.TrimPrefix(line, prefix), "\"} ", 2)
-		if len(parts) != 2 {
-			return snap, false
-		}
-		var bound float64
-		if parts[0] == "+Inf" {
-			bound = math.Inf(1)
-		} else {
-			parsed, err := strconv.ParseFloat(parts[0], 64)
-			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-				return snap, false
-			}
-			bound = parsed
-		}
-		count, ok := histCount(strings.TrimSpace(parts[1]))
-		if !ok {
-			return snap, false
-		}
-		snap.bounds = append(snap.bounds, bound)
-		snap.counts = append(snap.counts, count)
-	}
-	return snap, seenCount && validHist(snap)
-}
-
-func histWindow(start, end histSnap) (p95 float64, total uint64, kind string) {
-	if !validHist(start) || !validHist(end) {
-		return math.Inf(1), 0, "missing"
-	}
-	delta := make([]uint64, len(end.counts))
-	for i := range end.counts {
-		if start.bounds[i] != end.bounds[i] {
-			return math.Inf(1), 0, "missing"
-		}
-		if end.counts[i] < start.counts[i] {
-			return 0, 0, "restart"
-		}
-		delta[i] = end.counts[i] - start.counts[i]
-		if i > 0 && delta[i] < delta[i-1] {
-			return 0, 0, "restart"
-		}
-	}
-	total = delta[len(delta)-1]
-	if end.count < start.count || end.count-start.count != total {
-		return 0, 0, "restart"
-	}
-	if total == 0 {
-		return 0, 0, "empty"
-	}
-	need := 0.95 * float64(total)
-	p95 = math.Inf(1)
-	for i, count := range delta {
-		if float64(count) >= need {
-			return end.bounds[i], total, "ok"
-		}
-	}
-	return p95, total, "ok"
-}
-
-func gaugePair(body string) (committed, dispatched int64, ok bool) {
-	ok = true
-	for _, line := range strings.Split(body, "\n") {
-		switch {
-		case strings.HasPrefix(line, "market_event_last_committed "):
-			v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_committed ")), 10, 64)
-			if err != nil {
-				ok = false
-			} else {
-				committed = v
-			}
-		case strings.HasPrefix(line, "market_event_last_dispatched "):
-			v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "market_event_last_dispatched ")), 10, 64)
-			if err != nil {
-				ok = false
-			} else {
-				dispatched = v
-			}
-		}
-	}
-	if !strings.Contains(body, "market_event_last_committed ") || !strings.Contains(body, "market_event_last_dispatched ") {
-		ok = false
-	}
-	return committed, dispatched, ok
-}
-
-func parseTableBytes(body string) map[string]int64 {
-	out := map[string]int64{}
-	const prefix = "market_db_table_bytes{table=\""
-	for _, line := range strings.Split(body, "\n") {
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		rest := strings.TrimPrefix(line, prefix)
-		parts := strings.SplitN(rest, "\"} ", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		value, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		if err != nil {
-			continue
-		}
-		out[parts[0]] = value
-	}
-	return out
-}
+func asString(value any) string { return metricsread.AsString(value) }
 
 func millisStamp(stamp string) bool {
 	dot := strings.LastIndex(stamp, ".")
@@ -583,15 +436,4 @@ func sameEvent(left, right map[string]any) bool {
 		}
 	}
 	return true
-}
-
-func asString(value any) string {
-	switch typed := value.(type) {
-	case string:
-		return typed
-	case json.Number:
-		return typed.String()
-	default:
-		return ""
-	}
 }

@@ -53,6 +53,7 @@ func TestQueryAndStream(t *testing.T) {
 	}
 	defer cancel()
 	waitReady(t, svc.URL)
+	assertStatusReadByVerifier(t, svc.URL, "one-piece-http", "running")
 	if code := verifyCommand([]string{"--base-url", svc.URL, "--market", "one-piece-http", "--profile", "smoke"}, io.Discard); code != 0 {
 		t.Fatalf("smoke %d", code)
 	}
@@ -61,6 +62,7 @@ func TestQueryAndStream(t *testing.T) {
 	assertExpired(t, svc.URL, dbURL)
 	svc.pause()
 	waitStatus(t, svc.URL, "paused", http.StatusOK)
+	assertStatusReadByVerifier(t, svc.URL, "one-piece-http", "paused")
 	if statusCode(t, svc.URL+"/readyz") != http.StatusServiceUnavailable {
 		t.Fatal("paused readyz")
 	}

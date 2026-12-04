@@ -1,6 +1,6 @@
 #!/bin/sh
 # VoyageFeed 环境预检：换机首跑或 S4.6 复验前执行。输出 检查项/结果/建议 三列。
-# 只读检查，唯一 sudo 命令（iptables 探针）失败时跳过并提示，不自动执行任何修复。
+# 只读检查，sudo 只用于读取旧式 iptables 表（第 3 项），不可用时跳过并提示，不自动执行任何修复。
 set -u
 PASS=0; FAIL=0
 ok()   { printf '%-28s %-6s %s\n' "$1" OK "$2"; PASS=$((PASS+1)); }
@@ -21,15 +21,49 @@ for img in postgres:17 golang:1.25.14-bookworm debian:bookworm-slim; do
   docker image inspect "$img" >/dev/null 2>&1 && ok "镜像 $img" 本地存在 || bad "镜像 $img" "缺失；Docker Hub 超时先配镜像加速器再 docker pull"
 done
 
-# 3 iptables-legacy 探针（需要 sudo；不可用则提示人工）
-OUT=$(sudo -n iptables -S FORWARD 2>&1)
-if echo "$OUT" | grep -q 'iptables-legacy tables present'; then
-  bad "iptables-legacy" "命中已知坑：legacy 残留链会杀容器间流量；修复见 PLAN 环境坑第 1 条"
-elif echo "$OUT" | grep -q '^-P FORWARD'; then
-  ok "iptables-legacy" "无 legacy 残留告警"
-else
-  info "iptables-legacy" "sudo 不可用，人工执行：sudo iptables -S FORWARD 查 Warning 字样"
-fi
+# 3 iptables-legacy 探针。这一项只解释原因，连通与否以第 4 项的「容器间网络」探针为准。
+#   先免 sudo 看系统 iptables 的后端：是 legacy 时旧式表就是 Docker 的现行规则，判 OK，不去碰 sudo。
+#   否则看旧式表的内容（需要 sudo）：策略 DROP，或任一规则跳到以 DOCKER 开头的链 → FAIL；
+#   策略 ACCEPT 且没有规则 → OK；旧式模块未加载或没有 filter 表 → OK；
+#   ACCEPT 且只有非 DOCKER 规则、sudo 不可用、命令失败 → INFO。
+#   VF_LEGACY_NAMES、VF_IPTABLES、VF_PRIV 只供桩测试替换路径与提权方式。
+legacy_names=${VF_LEGACY_NAMES:-/proc/net/ip_tables_names}
+iptables_bin=${VF_IPTABLES:-$(command -v iptables 2>/dev/null || echo /usr/sbin/iptables)}
+priv="sudo -n"; [ "$(id -u)" = 0 ] && priv=""
+priv=${VF_PRIV-$priv}
+ver=$("$iptables_bin" --version 2>/dev/null || true)
+case "$ver" in
+  *"(legacy)"*)
+    ok "iptables-legacy" "系统 iptables 是旧式后端，旧式表是现行规则" ;;
+  *)
+    if [ ! -e "$legacy_names" ]; then
+      ok "iptables-legacy" "旧式 iptables 模块未加载，旧式表不存在"
+    elif [ -n "$priv" ] && ! $priv true 2>/dev/null; then
+      info "iptables-legacy" "旧式模块已加载，sudo 不可用，人工执行：sudo iptables-legacy -S FORWARD；正常时应只有 -P FORWARD ACCEPT 一行，否则见 PLAN 环境坑第 1 条"
+    else
+      TABLES=$($priv cat "$legacy_names" 2>/dev/null); RC=$?
+      if [ "$RC" -ne 0 ]; then
+        info "iptables-legacy" "读不到旧式表清单（退出码 $RC），人工执行：sudo iptables-legacy -S FORWARD"
+      elif ! printf '%s\n' "$TABLES" | grep -qx filter; then
+        ok "iptables-legacy" "旧式 filter 表不存在"
+      else
+        RULES=$($priv iptables-legacy -S FORWARD 2>&1); RC=$?
+        if [ "$RC" -ne 0 ]; then
+          info "iptables-legacy" "iptables-legacy -S FORWARD 失败（退出码 $RC）：$(printf '%s' "$RULES" | head -n 1)"
+        elif printf '%s\n' "$RULES" | grep -Eq '^-P FORWARD DROP[[:space:]]*$' || printf '%s\n' "$RULES" | grep -Eq '(^|[[:space:]])-[jg][[:space:]]+DOCKER[A-Za-z0-9_-]*([[:space:]]|$)'; then
+          bad "iptables-legacy" "系统 iptables 不是旧式后端，旧式 FORWARD 链里却有 DROP 策略或 DOCKER 链，会丢容器间流量（Docker 被单独指定用旧式后端时属误报）：$(printf '%s\n' "$RULES" | grep -E '^-P FORWARD|(^|[[:space:]])-[jg][[:space:]]+DOCKER' | tr '\n' ';')；修复见 PLAN 环境坑第 1 条"
+        elif printf '%s\n' "$RULES" | grep -Eq '^-P FORWARD ACCEPT[[:space:]]*$' && ! printf '%s\n' "$RULES" | grep -Eq '^-[AI][[:space:]]'; then
+          ok "iptables-legacy" "策略 ACCEPT，FORWARD 链没有规则"
+        elif printf '%s\n' "$RULES" | grep -Eq '^-P FORWARD ACCEPT[[:space:]]*$'; then
+          info "iptables-legacy" "旧式 FORWARD 链有规则但没有 DOCKER 跳转，人工核对：$(printf '%s\n' "$RULES" | grep -E '^-[AI][[:space:]]' | tr '\n' ';')"
+        else
+          info "iptables-legacy" "无法识别 iptables-legacy 的输出，人工核对：$(printf '%s' "$RULES" | head -n 3 | tr '\n' ';')"
+        fi
+      fi
+    fi
+    # 模块未加载时不可能有残留，这一行只在模块已加载时提示。
+    [ -e "$legacy_names" ] && info "iptables-legacy nat" "旧式 nat 表与 IPv6 旧式表的残留不在判法内；2026-12-03 的修复只清了 filter"
+esac
 
 # 4 容器网络连通探针（临时网络 + pg_isready）
 NET="vf-preflight-$$"
