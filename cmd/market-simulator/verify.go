@@ -22,6 +22,9 @@ import (
 )
 
 var errScaleFirst = errors.New("压测首条序号不连续")
+var errScaleSequence = errors.New("序号不连续")
+var errScaleSubscribed = errors.New("subscribed 确认帧无效")
+var errScaleReplay = errors.New("subscribed 回放水位无效")
 var errScaleMillis = errors.New("generated_at 缺少毫秒")
 
 var scaleTables = []string{"market_events", "bars_1m", "instrument_states", "instruments"}
@@ -49,25 +52,35 @@ func verifyCommand(args []string, stderr io.Writer) int {
 	}
 }
 
+// readyTimeout 是单次就绪探测的时限：verify --profile ready 用它，压测验收窗口前阶段的就绪检查也用它。
+const readyTimeout = 2 * time.Second
+
 func verifyReady(base string, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
-	if err != nil {
-		fmt.Fprintln(stderr, "readyz 请求失败。")
-		return 1
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Fprintln(stderr, "readyz 没有响应。")
-		return 1
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(stderr, "readyz 未就绪。")
+	if err := readyProbe(ctx, base); err != nil {
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	return 0
+}
+
+// readyProbe 在给定的上下文里探一次 /readyz，只有 HTTP 200 算就绪。
+// 失败时返回的错误就是要打印的那句话，印不印由调用方定：压测验收要先判断是不是窗口前的截止先到。
+func readyProbe(ctx context.Context, base string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/readyz", nil)
+	if err != nil {
+		return errors.New("readyz 请求失败。")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return errors.New("readyz 没有响应。")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("readyz 未就绪。")
+	}
+	return nil
 }
 
 func verifySmoke(base, market string, stderr io.Writer) int {

@@ -157,7 +157,7 @@ func (s *scaleScenario) stream(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	if s.mode != "warmup_old_stamp" && s.mode != "warmup_gap" {
-		// 其余模式等起点抓取完成、窗口即将开始时再发首帧，保证帧落在正式窗口内；
+		// 其余模式等起点抓取开始再发首帧；窗口在抓取返回之后才建立，边界附近帧按接收时刻归属；
 		// 两个预热类用例相反，帧必须出现在全路确认之前。
 		select {
 		case <-s.started:
@@ -280,15 +280,20 @@ func TestScaleWindowBeginsAfterAllSubscribed(t *testing.T) {
 func TestScaleWindowRejectsLateEOFAndClientLag(t *testing.T) {
 	for _, mode := range []string{"tail_eof", "client_lags", "catch_timeout", "bad_subscribed"} {
 		t.Run(mode, func(t *testing.T) {
-			_, code, out, _ := runScaleScenario(t, mode, 2, 200*time.Millisecond, 250*time.Millisecond)
+			const window, catch = 200 * time.Millisecond, 250 * time.Millisecond
+			_, code, out, elapsed := runScaleScenario(t, mode, 2, window, catch)
 			if code == 0 {
 				t.Fatalf("%s不应通过: %s", mode, out)
 			}
 			if mode == "tail_eof" && !strings.Contains(out, "订阅") {
 				t.Fatalf("尾段断开未作为订阅错误: %s", out)
 			}
-			if (mode == "client_lags" || mode == "catch_timeout") && !strings.Contains(out, "结束后 5 秒内没有追平。") {
+			if (mode == "client_lags" || mode == "catch_timeout") && !strings.Contains(out, "结束后 0.25 秒内没有追平。") {
 				t.Fatalf("实收落后未判定: %s", out)
+			}
+			// 预算断言: 没追平的路径在追平截止前后收场，不进宽限（宽限 500 毫秒，见 runScaleScenario）。
+			if (mode == "client_lags" || mode == "catch_timeout") && elapsed > window+catch+500*time.Millisecond {
+				t.Fatalf("%s: 耗时 %v，没追平的路径不进宽限（上限 %v）: %s", mode, elapsed, window+catch+500*time.Millisecond, out)
 			}
 		})
 	}
@@ -300,11 +305,11 @@ func TestScaleWindowCatchAndFixedTarget(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("限内实收追平未通过: %d %s", code, out)
 			}
-			if mode == "fixed_target" && !strings.Contains(out, "目标=50") {
+			if mode == "fixed_target" && !strings.Contains(out, "目标序号=50") {
 				t.Fatalf("终点目标漂移: %s", out)
 			}
 			// 追平轮询把服务端的已发送水位更新到目标；这一行不能停在结束抓取时的旧值（R-09b 遗留的缺口 M32）。
-			if mode == "fixed_target" && !strings.Contains(out, "scale 服务端 目标=50 最终已发送=50 水位差=0") {
+			if mode == "fixed_target" && !strings.Contains(out, "scale 服务端 目标序号=50 追平后已发送序号=50 目标减已发送=0") {
 				t.Fatalf("服务端行的最终已发送没有随轮询更新: %s", out)
 			}
 		})
@@ -340,7 +345,7 @@ func TestScaleWindowRejectsWarmupAndCatchGaps(t *testing.T) {
 
 func TestScaleWindowEndScrapeSharesCatchDeadline(t *testing.T) {
 	_, code, out, elapsed := runScaleScenario(t, "end_scrape_hang", 1, 150*time.Millisecond, 150*time.Millisecond)
-	if code == 0 || !strings.Contains(out, "metrics 读取失败。") {
+	if code == 0 || !strings.Contains(out, "metrics 读取失败：") {
 		t.Fatalf("结束抓取挂起未失败: %s", out)
 	}
 	if elapsed > time.Second {
@@ -409,7 +414,7 @@ func TestScaleWindowStartsAfterStartScrapeDone(t *testing.T) {
 	if before < 50 {
 		t.Fatalf("桩在抓取期间只发了 %d 帧，这一例分不出 T0 取在哪里", before)
 	}
-	got := eventCountOf(t, lineStarting(out, "scale 客户端 1 实收="))
+	got := eventCountOf(t, lineStarting(out, "scale 客户端 1 实收序号="))
 	if inWindow-got > 5 || got-inWindow > 5 {
 		t.Fatalf("窗口内事件 %d 条，桩在 T0 之后发出 %d 条（抓取期间另有 %d 条）: %s", got, inWindow, before, out)
 	}
@@ -433,7 +438,7 @@ func TestScaleWindowIgnoresWarmupFramesInEventCount(t *testing.T) {
 // subscribed 的回放水位小于开跑前读到的游标，必须判失败（R-09b 遗留的缺口 M16）。
 func TestScaleWindowRejectsLowReplayWatermark(t *testing.T) {
 	_, code, out, _ := runScaleScenario(t, "replay_low", 1, 200*time.Millisecond, 250*time.Millisecond)
-	if code == 0 || !strings.Contains(out, "订阅 1 失败：subscribed 回放水位无效。") {
+	if code == 0 || !strings.Contains(out, "订阅 1 subscribed 回放水位无效。") {
 		t.Fatalf("回放水位低于游标未判失败: %d %s", code, out)
 	}
 }
@@ -447,10 +452,10 @@ func lineStarting(out, prefix string) string {
 	return ""
 }
 
-// eventCountOf 读出逐路汇总行末尾「事件=N」的 N。
+// eventCountOf 读出逐路汇总行末尾「窗口事件数=N」的 N。
 func eventCountOf(t *testing.T, line string) int {
 	t.Helper()
-	mark := "事件="
+	mark := "窗口事件数="
 	i := strings.LastIndex(line, mark)
 	if i < 0 {
 		t.Fatalf("汇总行缺事件数：%s", line)

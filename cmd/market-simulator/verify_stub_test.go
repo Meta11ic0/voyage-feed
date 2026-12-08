@@ -180,7 +180,7 @@ func TestScaleStubNormal(t *testing.T) {
 	_, stderr := runStub(t, "scale", func(base string, stderr io.Writer) int {
 		return verifyScaleRun(base, "stub", stderr, scaleOptions{grace: stubGrace, window: 700 * time.Millisecond, clients: 2, catch: 300 * time.Millisecond})
 	})
-	for _, part := range []string{"视角=", "nproc=", "mem_total=", "cgroup_memory=", "水位差=", "表 market_events 字节=", "请求样本=", "写入p95上限="} {
+	for _, part := range []string{"视角=", "nproc=", "mem_total=", "cgroup_memory=", "目标减实收=", "表 market_events 字节=", "成功采样数=", "写入p95上限="} {
 		if !strings.Contains(stderr, part) {
 			t.Fatalf("缺少 %s：%s", part, stderr)
 		}
@@ -657,8 +657,8 @@ func TestScaleStubMetricsHangAfterWindow(t *testing.T) {
 		mode   string
 		reason string
 	}{
-		{name: "窗口末读取挂起", mode: "scale-metricshang", reason: "metrics 读取失败。"},
-		{name: "追平轮询挂起", mode: "scale-pollhang", reason: "结束后 5 秒内没有追平。"},
+		{name: "窗口末读取挂起", mode: "scale-metricshang", reason: "metrics 读取失败："},
+		{name: "追平轮询挂起", mode: "scale-pollhang", reason: "结束后 0.5 秒内没有追平。"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -694,7 +694,7 @@ func TestScaleStubCatchTargetFixed(t *testing.T) {
 	}
 	// 窗口末已发送 30 落后已提交 40，验收必须轮询；第 3 次读取时已发送 40 到达目标，最新已提交已涨到 50。
 	// 追平后判据 C5 还要读两次：第 4 次是宽限的基线，第 5 次看到提交计数前进 10 就停。
-	if !strings.Contains(stderr, "已提交=40 已发送=30") {
+	if !strings.Contains(stderr, "窗口末已提交序号=40 窗口末已发送序号=30") {
 		t.Fatalf("stderr：%s", stderr)
 	}
 	stub.mu.Lock()
@@ -732,7 +732,7 @@ func TestScaleStubSampleError(t *testing.T) {
 		if !strings.Contains(stderr, "请求样本为空或请求 p95 不是有限数。") {
 			t.Fatalf("stderr：%s", stderr)
 		}
-		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "请求样本=0") || strings.Contains(stderr, "请求错误=0") {
+		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "成功采样数=0") || strings.Contains(stderr, "请求错误=0") {
 			t.Fatalf("stderr：%s", stderr)
 		}
 		if !strings.Contains(stderr, "C6 请求错误") || !strings.Contains(stderr, "C3 成功采样不足") {
@@ -748,7 +748,7 @@ func TestScaleStubSampleError(t *testing.T) {
 		if code == 0 {
 			t.Fatalf("有请求错误仍退出 0。stderr：%s", stderr)
 		}
-		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "请求错误=1") || strings.Contains(stderr, "请求样本=0") {
+		if !hasSampleError(stderr, 1) || !strings.Contains(stderr, "请求错误=1") || strings.Contains(stderr, "成功采样数=0") {
 			t.Fatalf("stderr：%s", stderr)
 		}
 		if !strings.Contains(stderr, "C6 请求错误 1 次。") || !strings.Contains(stderr, "C3 成功采样不足：1 次，门槛 2 次") {

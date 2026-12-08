@@ -22,12 +22,12 @@ scripts/preflight.sh    环境预检（工具链、镜像、容器网络、数�
 
 ## 快速开始
 
-只运行服务只需要 Docker（含 Compose v2）。照做「查询与订阅」里的示例还需要 `curl` 和 `python3`，命令行订阅要另外下载 `websocat`（下载命令见该节）；「环境与验收」和「数据重建」两节的命令需要主机上有 Go 1.25。本文的命令由代理在 Ubuntu 24.04 + Docker 上按出现顺序执行过一遍（两条会一直跟随的命令是加超时跑的），结果见 RECORD 2026-11-25 23:55 条；浏览器脚本和下面的模块代理覆盖示例没有执行过。已知的环境坑（主机 `go` 不在 PATH、镜像拉取超时、容器间网络不通）见 PLAN「环境与依赖（跨机器同步用）」一节，换机首跑先执行 `sh scripts/preflight.sh`。
+只运行服务只需要 Docker（含 Compose v2）。照做「查询与订阅」里的示例还需要 `curl` 和 `python3`，「环境与验收」里的压测命令块也要 `curl`，命令行订阅要另外下载 `websocat`（下载命令见该节）；「环境与验收」和「数据重建」两节的命令需要主机上有 Go 1.25。本文的命令由代理在 Ubuntu 24.04 + Docker 上按出现顺序执行过一遍（两条会一直跟随的命令是加超时跑的），结果见 RECORD 2026-11-25 23:55 条；其中对 `127.0.0.1` 的 `curl` 示例在 2026-12-08 加了 `--noproxy '*'`，加完又对着开发栈逐条执行过一遍，见 RECORD 2026-12-08 17:43 条；浏览器脚本和下面的模块代理覆盖示例没有执行过。已知的环境坑（主机 `go` 不在 PATH、镜像拉取超时、容器间网络不通）见 PLAN「环境与依赖（跨机器同步用）」一节，换机首跑先执行 `sh scripts/preflight.sh`。
 
 ```sh
 docker compose up -d --build --wait     # 起开发环境（数据库 + 行情进程），首次会构建镜像
 docker compose ps                       # 两个容器都应为 healthy
-curl http://127.0.0.1:8787/readyz       # 返回 ok
+curl --noproxy '*' http://127.0.0.1:8787/readyz       # 返回 ok
 ```
 
 构建镜像时，容器内的 Go 模块代理默认是 `https://goproxy.cn,direct`（国内镜像）。换到别的网络环境时用环境变量 `VF_BUILD_GOPROXY` 覆盖，例如 `VF_BUILD_GOPROXY=https://proxy.golang.org,direct docker compose up -d --build`。构建日志会打印生效的代理地址和模块清单，模块来源可以从日志里查到。
@@ -64,7 +64,7 @@ docker compose down
 
 ```sh
 docker compose -p voyage-feed up -d --wait
-curl http://127.0.0.1:8787/v1/markets/one-piece-dev/status    # model_version 应为 random-v1
+curl --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/status    # model_version 应为 random-v1
 docker compose -p voyage-feed down
 docker compose up -d --wait                                  # 回到新基线，下面各节都假设它在运行
 ```
@@ -102,21 +102,21 @@ docker compose exec -T db psql -U voyage -d voyage -c "\copy (SELECT m.model_ver
 
 ```sh
 # 市场状态（logical_tick 和 last_event_seq 持续前进；model_version 说明规则版本）
-curl http://127.0.0.1:8787/v1/markets/one-piece-dev/status
+curl --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/status
 
 # 快照 / 逐笔 / 板块 / K 线
-curl http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot
+curl --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot
 # 历史从保留边界内读取：游标取 first_retained_seq - 1（写死 0 的话，逐笔清理后会得到 410）
-FIRST=$(curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/status | python3 -c 'import json, sys; print(json.load(sys.stdin)["first_retained_seq"])')
-curl -s "http://127.0.0.1:8787/v1/markets/one-piece-dev/events?after_seq=$((FIRST - 1))&limit=5"
-curl http://127.0.0.1:8787/v1/markets/one-piece-dev/sectors
-curl 'http://127.0.0.1:8787/v1/markets/one-piece-dev/bars?symbol=D14001F4649BOP&interval=1m'
+FIRST=$(curl -s --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/status | python3 -c 'import json, sys; print(json.load(sys.stdin)["first_retained_seq"])')
+curl -s --noproxy '*' "http://127.0.0.1:8787/v1/markets/one-piece-dev/events?after_seq=$((FIRST - 1))&limit=5"
+curl --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/sectors
+curl --noproxy '*' 'http://127.0.0.1:8787/v1/markets/one-piece-dev/bars?symbol=D14001F4649BOP&interval=1m'
 ```
 
 按名称找标的（接口不支持按名称过滤，取列表后本地搜；列表按 `next_after_symbol` 翻页）：
 
 ```sh
-curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/instruments | python3 -c '
+curl -s --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/instruments | python3 -c '
 import json, sys
 for item in json.load(sys.stdin)["items"]:
     if "路飞" in item["name"]:
@@ -134,7 +134,7 @@ chmod +x websocat && ./websocat --version
 
 ```sh
 # 游标取有效快照的 as_of_seq：从快照时刻之后开始收（不要写死 0，清理后会 410）
-AS_OF=$(curl -s http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot | python3 -c 'import json, sys; print(json.load(sys.stdin)["as_of_seq"])')
+AS_OF=$(curl -s --noproxy '*' http://127.0.0.1:8787/v1/markets/one-piece-dev/snapshot | python3 -c 'import json, sys; print(json.load(sys.stdin)["as_of_seq"])')
 ./websocat "ws://127.0.0.1:8787/v1/stream?market_id=one-piece-dev&after_seq=$AS_OF"
 ```
 
@@ -208,6 +208,8 @@ sync().catch(console.error);
 
 三环境宿主端口 8787/8788/8789 都只绑定 127.0.0.1 回环、外部不可达；下文 verify 命令里的 8787 是容器内视角。自动验收未覆盖或没有验证的场景，见 PLAN「S4.6 第二轮修订」末尾的登记表与 RECORD 2026-11-25 20:54 条；更早的见 RECORD 2026-11-19 11:20 补注。
 
+本机设了 HTTP 代理时，`curl` 访问 `127.0.0.1` 要带 `--noproxy '*'`：`no_proxy` 不含 `127.0.0.1` 的话，请求会先走代理；服务没起时拿到的是代理的 502 而退出码还是 0，看起来像服务出了故障。本文的示例都已带上。
+
 环境准备（镜像、代理、已知环境坑）见 [PLAN.md](PLAN.md) 的「环境与依赖（跨机器同步用）」章节。
 
 ```sh
@@ -236,9 +238,16 @@ docker compose -f compose.full.yaml exec -T market \
   --market one-piece-c1198-v2 --profile smoke
 
 docker compose -f compose.scale.yaml up -d --build --wait
+# 起栈或重启行情、数据库容器后，从启动算起等满 5 分钟再压测，原因见下文
+sleep 300   # 这 5 分钟屏幕上没有输出
+stamp=$(date +%Y%m%d-%H%M%S)   # 每一轮的文件名不同，下一轮不覆盖上一轮的
+curl -sS --noproxy '*' --fail -m 8 http://127.0.0.1:8788/metrics > "/tmp/metrics-before-$stamp.txt"   # 8788 是压测环境在主机上的端口
 docker compose -f compose.scale.yaml exec -T market \
   /app/market-simulator verify --base-url http://127.0.0.1:8787 \
-  --market one-piece-scale --profile scale   # 60 秒十路订阅压测
+  --market one-piece-scale --profile scale > "/tmp/scale-verifier-$stamp.txt" 2>&1   # 60 秒十路订阅压测
+echo "验收器退出码 $?（0 为通过），完整输出在 /tmp/scale-verifier-$stamp.txt"
+cat "/tmp/scale-verifier-$stamp.txt"
+curl -sS --noproxy '*' --fail -m 8 http://127.0.0.1:8788/metrics > "/tmp/metrics-after-$stamp.txt"
 
 # 正式与压测环境用完停掉（数据卷保留）
 docker compose -f compose.full.yaml down
@@ -247,6 +256,8 @@ docker compose -f compose.scale.yaml down
 
 集成测试使用 `DATABASE_URL`。Compose 已配置专用 PostgreSQL 实例和 `voyage_test` 库。宿主直跑时使用同样隔离的实例和已创建的 `voyage_test`，连接角色须能创建测试 schema 并管理该库的连接。两步分包顺序见 PLAN，宿主直跑一律加 `-count=1`。验收以各命令退出码为准。
 
+起栈或重启行情、数据库任一容器后，从最近一次启动算起等 5 分钟再跑压测；是否等够，以行情、数据库两个容器里较晚的启动时刻（`docker compose -f compose.scale.yaml ps` 的状态栏，两个容器都到 Up 5 minutes 就等够了）和验收器输出的 T0 为准。刚启动的头几分钟里提交可能偏慢，等待时间留了余量：起栈 10 秒就开压的一次，窗口里有 4 次提交超过 250 毫秒，C1、写入 p95、每路收到 p95 三行不通过，成因没有查清。没等够的那一跑不算验收结果，通过也不算，记录里注明没等够，等够后重跑；等够后跑的那一轮不通过的，按真实失败处理。每一轮都在压测前后各存一份 `/metrics`（命令见上），没等够的那一跑也照留输出和这两份文件；文件在 `/tmp`，重启后会被系统清掉，要留档的先另存。依据见 PLAN 的 R-13。
+
 压测验收器在全部订阅确认后统一采样60秒，结束抓取固定目标，各客户端与服务端须在同一个额外5秒截止内追平；追平完成后最多再观察3秒，叫宽限。通过须同时满足下面八条判据和写入p95小于250毫秒。判据全部检查完再逐条列出，每条一行带实测值、门槛与是否通过，任一条不通过退出码非零。直方图桶或count缺失、非法或倒退仍立即失败。
 
 - 区间内提交数（C1）：从起点抓取到宽限结束的实测秒数内，提交不少于这段秒数的九成五，向上取整（60秒窗口加3秒宽限时至少60次）。
@@ -254,30 +265,37 @@ docker compose -f compose.scale.yaml down
 - 状态采样（C3）：窗口内 `/status` 成功采样不少于窗口秒数的九成五（60秒至少57次），成功的采样都是running。
 - 结束时就绪（C4）：窗口结束时 `/readyz` 为200。
 - 追平后前进（C5）：宽限内提交计数至少前进2。
-- 请求质量（C6）：请求错误为0，`/status` 请求p95小于0.1秒。
+- 请求质量（C6）：请求错误为0，`/status` 请求p95小于0.1秒。请求错误指 `/status` 采样出错、超过2秒，或挂到窗口结束且已等满1秒。
 - 事件密度（C7）：每路窗口内事件数不少于每秒25条（压测口径1500标的、每步2%成交概率，期望约每秒30条）。
 - 每路收到延迟（C8）：每路的收到p95小于1秒。
 
-同样长度的停摆落在计量区间内任何位置结论相同。已登记的边界：宽限最后约3秒才开始的停摆量不全；宽限里提交计数已前进满2次之后的停摆不在判定内。
+停摆多久会被判失败，取决于被挡的那一步恢复时是否还提交。恢复时仍提交的停摆：停3秒以内通过，停4秒九成八的情况通过，停5秒约三成的情况通过，停6秒起必判失败。那一步作废的停摆：数据库错误计数必加1，C2必判失败，与停多久无关。同样长度的停摆在T0到Tend之间开始、恢复时离宽限截止还有1.5秒以上的，结论与落在窗口的哪里无关；恢复时仍提交的，离截止0.3秒到1.5秒之间恢复的也一样。停到宽限将尽才恢复的另算：恢复时仍提交的，离宽限截止不到约0.3秒才恢复的，由C5判不通过；那一步作废的，重连成功时离截止不到约1.2秒的，由C5判不通过。各档的数是按写入循环和验收器的读数节拍模拟的，实栈上验过4秒、6秒、8秒三个时长。已登记的边界：计量区间最后约3秒（也就是宽限）里才开始的停摆量不全；宽限里提交计数已前进满2次之后的停摆不在判定内。
 
 压测输出图例：
 
-- 通过与否以退出码为准。每条判据一行「scale 判据 编号 名称 实测=… 门槛=… 通过或不通过」，通过时也列；不通过的另按编号写一句带实测值的话。
+- 全部通过且追平完成时，最后输出「scale 通过」，后接九条判据的名称与实测值（区间内提交数、踢除与数据库错误、状态采样、结束时就绪、追平后前进、请求质量、事件密度、写入延迟、每路收到延迟）；通过与否以退出码为准。每条判据一行「scale 判据 编号 名称 实测=… 门槛=… 通过或不通过」，通过时也列；不通过的另按编号写一句带实测值的话。
 - 「scale T0=… Tend=…」是窗口的起止时刻（UTC）；延迟与偏移都相对它们计。
 - 「视角=主机」或「视角=容器」是验收器在哪里跑。在主机上跑时经端口映射访问，延迟数字不与容器内的口径比较。
-- 每路的「实收」是这条连接连续消费到的最大序号；「水位差」是目标减实收，为负表示实收超过目标，属正常。
+- 每路的「实收序号」是这条连接连续消费到的最大序号；「目标序号」固定于结束抓取。「目标减实收」保留有符号差值，负值另附「超出=N」，表示已超过目标，属正常。服务端对应字段为「目标减已发送」。
 - 「追平耗时」相对窗口结束计，是主控首次观察到达到目标的时刻，只是上界。结束抓取时服务端已追平的话，服务端的值等于结束抓取完成偏移。
-- 摘要行的「已提交、已发送」是窗口结束时那一次指标抓取的快照，两者之差是那一刻的服务端积压；服务端行的「最终已发送」是追平结束时的状态。
-- 服务端的「已发送」是分发器入队的水位，不代表已经写到连接，送达以各路「实收」为准。
-- 每路行的「事件」是这一路在正式窗口内收到的事件数，C7按每路判；摘要行的「事件」是各路的整数平均。
-- 每路行的「收到p95」从事件写入前的生成时刻算起，包含数据库提交时间，每路都须小于1秒（C8）。摘要行的「合并收到p95」是各路样本合起来算的，只输出、不判定。
+- 摘要行的「窗口末已提交序号、窗口末已发送序号」是窗口结束时那一次指标抓取的快照，两者之差是那一刻的服务端积压；服务端行的「追平后已发送序号」是追平结束时的状态。
+- 服务端的「追平后已发送序号」是分发器入队的水位，不代表已经写到连接，送达以各路「实收序号」为准。
+- 每路行的「窗口事件数」是这一路在正式窗口内收到的事件数，C7按每路判；摘要行的「每路平均事件数」是各路的整数平均。
+- 每路行的「收到p95」从事件写入前的生成时刻算起，包含数据库提交时间，每路都须小于1秒（C8）。摘要行的「合并收到p95（仅记录）」是各路样本合起来算的，只输出、不判定。
 - 「写入p95上限」是直方图桶的上界，打印 0.100 表示 p95 落在 50 到 100 毫秒之间。
 - 请求错误为0且 `/status` 请求p95小于0.1秒才通过（C6）。窗口末前几毫秒才发起、被窗口结束取消的那一次采样两边都不算。
+- 「订阅路数、窗口秒数、成功采样数」分别表示订阅数量、正式窗口长度、窗口内成功的状态采样次数。
 - 「scale 只记录」一行是起点已提交的水位、采样里 `logical_tick` 连续未前进的最多次数、时钟倒挂（收到时刻早于生成时刻）的样本数，都不判定。
-- 每路读到目标后由验收器主动断开。对端关闭若在自身取消生效之前被读到，仍然判失败；与取消同时发生的对端断开无法区分，不再判定（已知边界，见 PLAN）。
+- 订阅出错时先一行「scale 客户端 N 诊断 实收序号=… 目标序号=… 完成=… 完成时刻=… 出错时刻=…」，再一句以「订阅 N」开头的失败句；序号不连续、确认帧不对、缺少毫秒这类帧错误在句末带「期望=… 实际=…」。开窗之后才失败的，最后另留「scale 失败进度」各行，带 UTC 的 T0、Tend 与每路的实收序号、窗口事件数。
+- 每路读到目标后由验收器主动断开。对端关闭若在自身取消生效之前被读到，仍然判失败，并另输出一行「scale 连接提示 对端关闭/连接中断，未作为自身取消豁免。」；与取消同时发生的对端断开无法区分，不再判定（已知边界，见 PLAN）。
 - 「指标抓取偏移」的方括号是相对 T0、Tend 的「请求发起、请求完成」两个偏移；起点第二个数恒为 0，因为 T0 定义为起点抓取完成。
+- 追平完成后有约3秒宽限，验收器照原来的节拍继续读指标，读到截止为止；没追平的路径不进宽限。只有最后一次读数恰好被宽限截止打断时可以只记录、不判失败，条件是此前至少有两次读数成功，这时另有一行「scale 宽限截止切断末次读数，仅记录。」。其它情况仍判失败：读到HTTP错误、单次读取超时、验收器被中断、此前已有读取失败。C1的终点取最后一次成功读回的时刻。
+- C2的两行计数（踢除、数据库错误）取自最新一次成功读到的指标正文。正文里缺任何一行，这一时刻的终值就算读不到（C2判「终值读不到」）；之后读到完整正文可以恢复。
+- 追平阶段读指标出过错时，判据行之前先有一行「scale 追平轮询错误 次数=N」，后面是最多5条错误原文。出错后恢复的照常继续判，不另加硬判据。
+- 窗口结束时那次指标抓取被追平时限（默认5秒）切断时，原始错误之后另有一行「scale 结束抓取耗尽追平时限 时限=…」。
+- 四行表体积（`market_events`、`bars_1m`、`instrument_states`、`instruments`）印在判据行与「scale 只记录」行之后；判据要用的指标缺失时仍在判据之前立即失败。
 
-压测后查看行情容器的日志和重启次数，验收器不替你查这两项：`docker compose -f compose.scale.yaml logs --no-color market` 正常为空；`docker inspect -f '{{.RestartCount}}' market-simulator-scale-v2-market-1` 正常为 0。写入端停摆由C1、C5判定；真实栈上的停摆负例N1做过一次（2026-12-04，写入端被挡8秒，C1与C3判不通过，退出码1），其余负例见 PLAN 的 R-13。成功的一跑实测63秒（60秒窗口加约3秒宽限），上限80秒。
+压测后查看行情容器的日志和重启次数，验收器不替你查这两项：`docker compose -f compose.scale.yaml logs --no-color market` 正常为空；`docker inspect -f '{{.RestartCount}}' market-simulator-scale-v2-market-1` 正常为 0。写入端停摆由C1、C5判定。真实栈上的停摆负例共六个：写入端被行锁挡住（8秒与6秒判失败，4秒整套通过，与上面的灵敏度一致）、暂停数据库容器约8秒、终止持写锁的会话、暂停行情容器约8秒，触发到的判据都与预期一致，记录见 PLAN 的 R-13 所指的 RECORD 条目。成功的一跑，验收器自身约63秒（60秒窗口加约3秒宽限）；经 `docker compose exec` 发起时，外面量到的墙钟再多1到2秒。当前总预算为窗口前10秒、窗口60秒、追平5秒、宽限3秒之和，默认78秒，不超过80秒。就绪检查（单次最多2秒）、读取游标、全部订阅确认与起点抓取共用入口开始的10秒截止；「scale 窗口前完成」记录耗时、确认路数和总预算，超时行带阶段与已确认路数。结束抓取与追平共用5秒截止，超时文案取实际配置。
 
 ## 数据重建
 

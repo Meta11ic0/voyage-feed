@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,7 @@ type criteriaStub struct {
 	followStream bool                                        // 水位取已经发出去的最大序号，长窗口里客户端总能追平
 	commits      func(n int) uint64                          // 第 n 次 /metrics 的提交计数；nil 用 stubCommitCount
 	slowWrites   bool                                        // 提交直方图里每 10 次有 1 次落在 (0.25, 0.5] 秒
+	metricCode   func(n int) int                             // 非 0 时这次 /metrics 以该状态码失败，不返回正文
 	metricDelay  func(n int) time.Duration                   // 第 n 次 /metrics 的延时
 	graceHang    bool                                        // 第 3 次 /metrics 起挂起不返回
 	kicks        func(n int) int64                           // nil 为 0
@@ -52,6 +54,15 @@ type criteriaStub struct {
 	sparseClient int                                         // 这一路的事件改用 sparseEvery；-1 表示没有
 	sparseEvery  time.Duration
 	slowClient   int // 这一路的每批 60 条里扣住 6 条 2 秒再放（真实延迟，不回填时间戳）；-1 表示没有
+	// 预算断言用的四个开关（测试席的关闭条件）。
+	streamHang   bool          // /v1/stream 的握手一直不返回，订阅一直不就绪
+	noSubscribed bool          // 握手成功，但确认帧一帧也不来
+	startHang    bool          // 第 1 次 /metrics（起点抓取）一直不返回
+	cursorHang   bool          // 第 1 次 /status（开跑前读游标）一直不返回
+	futureStamp  time.Duration // 事件时间戳比发出时刻晚这么多，制造时钟倒挂样本
+	noMillis     bool          // 事件的 generated_at 只到秒，第一条事件就被判「缺少毫秒」
+	badStamp     bool          // 事件的 generated_at 有毫秒但不是合法时间，验收器解析不了
+	onSample     func(n int)   // 第 n 次 /status 的通知，在处理器里调用
 }
 
 func newCriteriaStub() *criteriaStub {
@@ -79,6 +90,13 @@ func (s *criteriaStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.statusHits++
 		n := s.statusHits
 		s.mu.Unlock()
+		if s.cursorHang && n == 1 {
+			<-r.Context().Done()
+			return
+		}
+		if s.onSample != nil {
+			s.onSample(n)
+		}
 		// 第 1 次是开跑前读游标，不是采样，故障只加在采样上。
 		if s.sample != nil && n >= 2 {
 			delay, code := s.sample(n)
@@ -122,6 +140,16 @@ func (s *criteriaStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			level = s.sent
 		}
 		s.mu.Unlock()
+		if s.metricCode != nil {
+			if code := s.metricCode(n); code != 0 {
+				http.Error(w, "stub metrics failure", code)
+				return
+			}
+		}
+		if s.startHang && n == 1 {
+			<-r.Context().Done()
+			return
+		}
 		if s.graceHang && n >= 3 {
 			<-r.Context().Done()
 			return
@@ -182,17 +210,28 @@ func slowWriteHist(n uint64) string {
 
 // stream 在起点抓取完成之后按节拍发连续事件，直到验收器断开。
 func (s *criteriaStub) stream(w http.ResponseWriter, r *http.Request) {
+	if s.streamHang {
+		// 握手一直不返回，订阅一直不就绪，验收器在窗口前时限到期时判失败。
+		<-r.Context().Done()
+		return
+	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	readDone := make(chan struct{})
+	go func() { defer close(readDone); _, _, _ = conn.Read(r.Context()) }()
+	if s.noSubscribed {
+		// 握手之后连接已经交给处理器，请求上下文不再随对端断开而取消；等读返回，也就是等验收器断开。
+		// 等 r.Context().Done() 的话这里永远等不到，每次跑都留下这个处理器和这条连接。
+		<-readDone
+		return
+	}
 	s.mu.Lock()
 	s.streams++
 	index := s.streams - 1
 	s.mu.Unlock()
-	readDone := make(chan struct{})
-	go func() { defer close(readDone); _, _, _ = conn.Read(r.Context()) }()
 	write := func(body any) bool {
 		raw, _ := json.Marshal(body)
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
@@ -208,7 +247,14 @@ func (s *criteriaStub) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event := func(seq int64, stamp time.Time) bool {
-		body := map[string]any{"type": "trade", "event_seq": strconv.FormatInt(seq, 10), "generated_at": stamp.UTC().Format("2006-01-02T15:04:05.000Z07:00")}
+		generated := stamp.UTC().Format("2006-01-02T15:04:05.000Z07:00")
+		switch {
+		case s.noMillis:
+			generated = stamp.UTC().Format("2006-01-02T15:04:05Z07:00")
+		case s.badStamp:
+			generated = "2026-13-45T25:00:00.000Z"
+		}
+		body := map[string]any{"type": "trade", "event_seq": strconv.FormatInt(seq, 10), "generated_at": generated}
 		if !write(body) {
 			return false
 		}
@@ -220,6 +266,15 @@ func (s *criteriaStub) stream(w http.ResponseWriter, r *http.Request) {
 	if index == s.slowClient {
 		// 每批 60 条：54 条立刻发，6 条扣 2 秒再放，时间戳都是批次开始时刻。一批耗时 2 秒，密度每秒 30 条，
 		// 其中一成延迟 2 秒：这一路的 p95 是 2 秒，合并值被其余各路稀释后过不了线。
+		// 第一批等窗口开始之后再发。窗口的起点是起点抓取完成，而流在起点抓取到达时就放开，
+		// 头一批的几十条会跟 T0 抢先后，窗口内事件数在 120 到 174 之间摆（门槛 150，带竞态重复跑会偶发不足）。
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-readDone:
+			return
+		case <-r.Context().Done():
+			return
+		}
 		for base := int64(2); ; base += 60 {
 			stamp := time.Now()
 			var i int64
@@ -252,7 +307,7 @@ func (s *criteriaStub) stream(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for seq := int64(2); ; seq++ {
-		if !event(seq, time.Now()) {
+		if !event(seq, time.Now().Add(s.futureStamp)) {
 			return
 		}
 		select {
@@ -373,9 +428,10 @@ func TestScaleNeed(t *testing.T) {
 	}
 }
 
-// S1c 的算术，按真实比例的数：停摆跨过窗口末（Tend 前 3 秒到后 1 秒）时窗口内还有 57 次，
-// 只量到 Tend 的旧写法会放过；从起点抓取到宽限结束只有 59 次，不到 60，C1 判失败。
-// 同样 4 秒停摆落在窗口中段是 56 加 3，同样失败。健康时是 59 加 3。整套实跑的桩是 TestScaleCriteriaS1cStraddleStub。
+// S1c 的算术：60 秒窗口加 3 秒宽限、每秒一次提交时门槛是 60 次。下面的数按「停摆期间一次提交也没有」算。
+// 停摆跨过窗口末（Tend 前 3 秒到后 1 秒）：窗口里 57 次，宽限里再 2 次。只量到 Tend 的写法要 57 次，会放过；
+// 量到宽限结束是 59 次，不到 60，判失败。同样 4 秒停摆落在窗口中段：窗口里 56 次，宽限里 3 次，同样失败。健康时是窗口里 59 次加宽限里 3 次。
+// 实跑的桩是 TestScaleCriteriaS1cStraddleStub。
 func TestScaleCriteriaS1cStraddleArithmetic(t *testing.T) {
 	need := scaleNeed(scaleCommitRatio, 62.9, 1)
 	if need != 60 {
@@ -480,7 +536,7 @@ func TestScaleCriteriaS1bDiscriminatesRatio(t *testing.T) {
 	expectFailure(t, "S1b", out, code, "C1", "C1 计量区间内提交数不足：11 次，门槛 12 次。")
 }
 
-// S1c（C1，分歧 7）：停摆跨过窗口末。10 秒窗口里提交 10 次，只量到 Tend 的写法按 9.5 秒要 10 次，会放过；
+// S1c（C1）：停摆跨过窗口末。10 秒窗口里提交 10 次，只量到 Tend 的写法按 9.5 秒要 10 次，会放过；
 // 宽限 4.5 秒里再提交 2 次，量到宽限结束约 14.3 秒要 14 次，只有 12 次，判不通过。
 // 同样长度的停摆落在窗口中段是 S1b。要真跑 14.5 秒，-short 时跳过。
 func TestScaleCriteriaS1cStraddleStub(t *testing.T) {
@@ -657,6 +713,9 @@ func TestScaleCriteriaS3eSampleHungToWindowEnd(t *testing.T) {
 	}
 	code, out, elapsed := runCriteria(t, stub, scaleOptions{window: 2500 * time.Millisecond, clients: 2, catch: 500 * time.Millisecond, grace: 500 * time.Millisecond})
 	expectFailure(t, "S3e", out, code, "C3", "C3 成功采样不足：1 次，门槛 3 次；不成功 1 次。", "C6")
+	if !strings.Contains(out, "\nC6 请求错误 1 次。\n") {
+		t.Fatalf("S3e：挂到窗口结束的采样在 C6 这边也应记成请求错误。输出：\n%s", out)
+	}
 	if elapsed > 4*time.Second {
 		t.Fatalf("S3e：耗时 %s，超出预期。输出：\n%s", elapsed, out)
 	}
@@ -785,14 +844,19 @@ func TestScaleCriteriaS5fReadFailsAfterEnoughAdvance(t *testing.T) {
 		}
 		return 20
 	}
-	stub.metricDelay = func(n int) time.Duration {
+	stub.metricCode = func(n int) int {
 		if n >= 5 {
-			return 5 * time.Second
+			return http.StatusServiceUnavailable
 		}
 		return 0
 	}
-	code, out, _ := runCriteria(t, stub, criteriaOptions())
+	code, out, elapsed := runCriteria(t, stub, criteriaOptions())
 	expectFailure(t, "S5f", out, code, "C5", "C5 追平后写入端没有继续前进：宽限 0.5 秒内有读取失败或计数回退，见「scale 宽限」各行。", "C1")
+	// 真正HTTP失败发生在宽限截止前，前进已够数也不能豁免；仍受整跑预算约束。
+	// 余量取 0.25 秒：提前的 HTTP 失败立刻返回，整跑不应超过窗口加追平加宽限加这一点余量。
+	if limit := criteriaOptions().window + criteriaOptions().catch + criteriaOptions().grace + 250*time.Millisecond; elapsed > limit {
+		t.Fatalf("S5f：耗时 %s，超出窗口加追平加宽限加 0.25 秒（上限 %s）。输出：\n%s", elapsed, limit, out)
+	}
 }
 
 // S6（C6）：两次采样停 120 毫秒，超过默认的 0.1 秒门槛，其余照常，只让 C6 不通过。
@@ -900,26 +964,32 @@ func TestScaleCriteriaGraceHangEndsWithinGrace(t *testing.T) {
 	if !strings.Contains(out, "\nC2 终值读不到。\n") || !strings.Contains(out, "\nC1 宽限里读不到提交计数或计数回退，量不到宽限结束，见「scale 宽限」各行。\n") {
 		t.Fatalf("宽限挂起：C1 与 C2 应一起报读不到。输出：\n%s", out)
 	}
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("宽限挂起：耗时 %s，超出窗口加追平加宽限加余量。输出：\n%s", elapsed, out)
+	// 预算断言的余量是 0.2 秒，小于单次读数时限 1 秒：宽限里的读数若只受自己的时限约束，整跑会多拖约 0.6 秒（变异 M14）。
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("宽限挂起：耗时 %s，超出窗口加追平加宽限加 0.2 秒（上限 1.2 秒）。输出：\n%s", elapsed, out)
 	}
 }
 
 // 没追平的那条路径：能量到的判据照常一行一条列出，量不到宽限的 C5 印「未评估」，然后以追平失败收场。
+// 整跑在追平截止前后收场，不进宽限；C5 那一行的状态是「不通过」，不能印成「通过」。
 func TestScaleCriteriaNotCaughtStillListsJudgements(t *testing.T) {
 	stub := newCriteriaStub()
 	stub.committed = 1000000
-	code, out, _ := runCriteria(t, stub, criteriaOptions())
-	if code == 0 || !strings.Contains(out, "结束后 5 秒内没有追平。") {
+	opt := criteriaOptions()
+	code, out, elapsed := runCriteria(t, stub, opt)
+	if code == 0 || !strings.Contains(out, "结束后 0.5 秒内没有追平。") {
 		t.Fatalf("没追平仍退出 %d。输出：\n%s", code, out)
 	}
-	for _, want := range []string{"scale 判据 C1 区间内提交数 实测=", "scale 判据 C5 追平后前进 实测=未评估（没有追平）", "scale 判据 C4 结束时就绪 实测=200"} {
+	for _, want := range []string{"scale 判据 C1 区间内提交数 实测=", "scale 判据 C5 追平后前进 实测=未评估（没有追平） 门槛=2次 不通过", "scale 判据 C4 结束时就绪 实测=200"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("没追平的路径缺「%s」。输出：\n%s", want, out)
 		}
 	}
 	if strings.Contains(out, "\nC1 ") {
 		t.Fatalf("没追平时 C1 只量到 Tend，数字够就不该另报失败。输出：\n%s", out)
+	}
+	if limit := opt.window + opt.catch + opt.grace; elapsed > limit {
+		t.Fatalf("没追平：耗时 %s，应在追平截止前后收场、不进宽限（上限 %s）。输出：\n%s", elapsed, limit, out)
 	}
 }
 
@@ -934,7 +1004,7 @@ func TestScaleCriteriaD1DiagnosticsAfterTarget(t *testing.T) {
 	if !ok || !strings.Contains(diag, "诊断 ") {
 		t.Fatalf("缺诊断行。输出：\n%s", out)
 	}
-	for _, want := range []string{"实收=11 ", "目标=50 ", "完成=否 ", "完成时刻=- ", "出错时刻=Tend+"} {
+	for _, want := range []string{"实收序号=11 ", "目标序号=50 ", "完成=否 ", "完成时刻=- ", "出错时刻=Tend+"} {
 		if !strings.Contains(diag, want) {
 			t.Fatalf("诊断行缺「%s」：%s", want, diag)
 		}
@@ -954,9 +1024,191 @@ func TestScaleCriteriaD1DiagnosticsBeforeTarget(t *testing.T) {
 	if !ok || !strings.Contains(diag, "诊断 ") {
 		t.Fatalf("缺诊断行。输出：\n%s", out)
 	}
-	for _, want := range []string{"目标=未定 ", "完成=否 ", "出错时刻=Tend未定"} {
+	for _, want := range []string{"目标序号=未定 ", "完成=否 ", "出错时刻=Tend未定"} {
 		if !strings.Contains(diag, want) {
 			t.Fatalf("诊断行缺「%s」：%s", want, diag)
 		}
+	}
+}
+
+// 窗口前共用10秒；总预算是窗口前、窗口、追平、宽限四段之和，默认78秒。
+func TestScaleBudgetArithmetic(t *testing.T) {
+	opt := scaleOptions{}.withDefaults()
+	if opt.window != 60*time.Second || opt.catch != 5*time.Second || opt.grace != 3*time.Second || opt.clients != 10 {
+		t.Fatalf("默认选项被改动：窗口 %s，追平 %s，宽限 %s，订阅 %d 路", opt.window, opt.catch, opt.grace, opt.clients)
+	}
+	if got := opt.budget(); got != 78*time.Second || got > 80*time.Second {
+		t.Fatalf("默认总预算应为78秒且不超过80秒，实际 %s", got)
+	}
+	if scalePrepareTimeout+opt.window+opt.catch+opt.grace > opt.budget() {
+		t.Fatal("四段之和超出总预算")
+	}
+}
+
+// subscribeFailureLines 列出输出里以「订阅 N 」开头的失败句所在的行。
+// 订阅挂住由窗口前的截止统一收场，这时不应另有订阅失败句。
+func subscribeFailureLines(out string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "订阅 ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// budgetOptions 是预算用例的选项：窗口与追平都很短，整跑的时长几乎全是那 10 秒的窗口前时限，耗时的断言才分得清这个时限是多少。
+func budgetOptions() scaleOptions {
+	return scaleOptions{window: 200 * time.Millisecond, clients: 2, catch: 200 * time.Millisecond, grace: 200 * time.Millisecond}
+}
+
+// expectWithinBudget 断言窗口前阶段恰好用满窗口前时限（不是总预算）：短于它说明提前退出了，长于它说明有路径不受这个时限约束。
+func expectWithinBudget(t *testing.T, name string, elapsed time.Duration, opt scaleOptions, out string) {
+	t.Helper()
+	limit := scalePrepareTimeout
+	if elapsed < limit-500*time.Millisecond || elapsed > limit+3*time.Second {
+		t.Fatalf("%s：耗时 %s，应在窗口前时限 %s 上下（下限少 0.5 秒，上限多 3 秒）。输出：\n%s", name, elapsed, limit, out)
+	}
+}
+
+// 订阅一直不就绪（预算断言）：拨号挂住，或者握手成功但确认帧一直不来。判定失败，并在窗口前时限内收场。
+// 这条路径原先完全没有用例。两个场景各真跑 10 秒，-short 时跳过；彼此并行，也和另外两条 10 秒的用例并行。
+func TestScaleBudgetSubscribeNeverReady(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short：10 秒的慢用例")
+	}
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		set  func(s *criteriaStub)
+	}{
+		{"拨号挂住", func(s *criteriaStub) { s.streamHang = true }},
+		{"收不到确认帧", func(s *criteriaStub) { s.noSubscribed = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := newCriteriaStub()
+			tc.set(stub)
+			code, out, elapsed := runCriteria(t, stub, budgetOptions())
+			if code == 0 {
+				t.Fatalf("订阅一直不就绪仍退出 0。输出：\n%s", out)
+			}
+			if !strings.Contains(out, "scale 窗口前超时 阶段=订阅确认") || !strings.Contains(out, "已确认=0/2") {
+				t.Fatalf("订阅挂起应统一输出阶段及确认路数：%s", out)
+			}
+			if strings.Contains(out, "scale T0=") {
+				t.Fatalf("订阅没有全部就绪就开了窗口。输出：\n%s", out)
+			}
+			if lines := subscribeFailureLines(out); len(lines) > 0 {
+				t.Fatalf("订阅挂起由窗口前截止统一收场，不应另有订阅失败句：%q。输出：\n%s", lines, out)
+			}
+			expectWithinBudget(t, tc.name, elapsed, budgetOptions(), out)
+		})
+	}
+}
+
+// 起点抓取挂住（预算断言）：判定「窗口前超时，阶段=起点抓取」，在窗口前时限内收场。真跑 10 秒，-short 时跳过；和另外几条并行。
+func TestScaleBudgetStartScrapeHangs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short：10 秒的慢用例")
+	}
+	t.Parallel()
+	stub := newCriteriaStub()
+	stub.startHang = true
+	code, out, elapsed := runCriteria(t, stub, budgetOptions())
+	if code == 0 || !strings.Contains(out, "scale 窗口前超时 阶段=起点抓取") {
+		t.Fatalf("起点抓取挂住：应报「scale 窗口前超时 阶段=起点抓取」，退出码 %d。输出：\n%s", code, out)
+	}
+	if strings.Contains(out, "scale T0=") {
+		t.Fatalf("起点抓取没有返回就开了窗口。输出：\n%s", out)
+	}
+	expectWithinBudget(t, "起点抓取挂住", elapsed, budgetOptions(), out)
+}
+
+// 开跑前读游标挂住（预算断言）：判定「窗口前超时，阶段=读取游标」，在窗口前时限内收场。真跑 10 秒，-short 时跳过；和另外几条并行。
+func TestScaleBudgetCursorHangs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short：10 秒的慢用例")
+	}
+	t.Parallel()
+	stub := newCriteriaStub()
+	stub.cursorHang = true
+	code, out, elapsed := runCriteria(t, stub, budgetOptions())
+	if code == 0 || !strings.Contains(out, "scale 窗口前超时 阶段=读取游标") {
+		t.Fatalf("读游标挂住：应报「scale 窗口前超时 阶段=读取游标」，退出码 %d。输出：\n%s", code, out)
+	}
+	if strings.Contains(out, "scale T0=") {
+		t.Fatalf("读不到游标就开了窗口。输出：\n%s", out)
+	}
+	expectWithinBudget(t, "读游标挂住", elapsed, budgetOptions(), out)
+}
+
+// scaleLockedBuffer 是带锁的输出缓冲：验收器在主控协程里写，桩的处理器在别的协程里读。
+type scaleLockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *scaleLockedBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *scaleLockedBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// T0 那一行是真实负例的注入人计时用的，必须在窗口一开始就写出：首次采样到达桩的那一刻，输出里已经有这一行。
+// 挪到结束抓取之后再写，判据都还过得去，只有这里抓得住。
+func TestScaleT0LinePrintedBeforeFirstSample(t *testing.T) {
+	var buf scaleLockedBuffer
+	stub := newCriteriaStub()
+	var sampled, sawT0 atomic.Bool
+	stub.onSample = func(n int) {
+		if n == 2 {
+			sampled.Store(true)
+			sawT0.Store(strings.Contains(buf.String(), "scale T0="))
+		}
+	}
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	code := verifyScaleRun(srv.URL, "stub", &buf, criteriaOptions())
+	if code != 0 {
+		t.Fatalf("健康路径退出码 %d。输出：\n%s", code, buf.String())
+	}
+	if !sampled.Load() {
+		t.Fatalf("桩没有收到采样，这一例分不出 T0 行的时机。输出：\n%s", buf.String())
+	}
+	if !sawT0.Load() {
+		t.Fatalf("首次采样时 T0 行还没有写出。输出：\n%s", buf.String())
+	}
+}
+
+// 时钟倒挂样本只记录、不判定，但要数对：全部事件的时间戳都比发出时刻晚 1 秒时，窗口内每条事件都是一个倒挂样本。
+func TestScaleClockSkewSamplesCounted(t *testing.T) {
+	stub := newCriteriaStub()
+	stub.futureStamp = time.Second
+	code, out, _ := runCriteria(t, stub, criteriaOptions())
+	if code != 0 {
+		t.Fatalf("时钟倒挂只记录，不应判失败（退出码 %d）。输出：\n%s", code, out)
+	}
+	line, ok := lineWith(out, "scale 只记录 ")
+	if !ok {
+		t.Fatalf("缺只记录行。输出：\n%s", out)
+	}
+	parts := regexp.MustCompile(`时钟倒挂样本=(\d+)`).FindStringSubmatch(line)
+	if parts == nil {
+		t.Fatalf("只记录行里没有时钟倒挂样本数：%s", line)
+	}
+	skewed, err := strconv.Atoi(parts[1])
+	if err != nil {
+		t.Fatalf("时钟倒挂样本数读不出：%s", line)
+	}
+	events := eventCountOf(t, lineStarting(out, "scale 客户端 1 实收序号=")) + eventCountOf(t, lineStarting(out, "scale 客户端 2 实收序号="))
+	if skewed == 0 || skewed != events {
+		t.Fatalf("时钟倒挂样本应为窗口内事件数 %d，实际 %d。输出：\n%s", events, skewed, out)
 	}
 }

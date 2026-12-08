@@ -21,16 +21,17 @@ import (
 // 压测判据的门槛（PLAN 的 R-13；评审定稿见 RECORD 2026-12-04 13:59 条）。编号 C1 到 C7，
 // 与失败桩、变异同号。比例类门槛按窗口时长折算、向上取整，60 秒窗口的对应值写在注释里。
 const (
-	scaleCommitRatio   = 0.95            // C1：起点抓取到宽限结束的提交次数不少于这段秒数乘这个比例，60 秒窗口加 3 秒宽限至少 60 次
-	scaleSampleRatio   = 0.95            // C3：成功的 /status 采样不少于应采次数乘这个比例，每秒一采时至少 57 次
-	scaleAdvance       = 2               // C5：追平后的宽限内提交计数至少前进这么多次
-	scaleEventsPerSec  = 25.0            // C7：每路窗口内事件数不少于窗口秒数乘这个数，60 秒窗口至少 1500 条
-	scaleRequestP95    = 0.1             // C6：/status 请求 p95 门槛，秒
-	scaleSampleTimeout = 2 * time.Second // 单次采样超过它算不成功
-	scaleSampleHung    = time.Second     // 挂到窗口结束、且到窗口结束已等了这么久的采样算不成功
-	scaleReadyTimeout  = time.Second     // C4：窗口结束时探测 /readyz 的时限
-	scalePollEvery     = 200 * time.Millisecond
-	scalePollTimeout   = time.Second
+	scaleCommitRatio    = 0.95            // C1：起点抓取到宽限结束的提交次数不少于这段秒数乘这个比例，60 秒窗口加 3 秒宽限至少 60 次
+	scaleSampleRatio    = 0.95            // C3：成功的 /status 采样不少于应采次数乘这个比例，每秒一采时至少 57 次
+	scaleAdvance        = 2               // C5：追平后的宽限内提交计数至少前进这么多次
+	scaleEventsPerSec   = 25.0            // C7：每路窗口内事件数不少于窗口秒数乘这个数，60 秒窗口至少 1500 条
+	scaleRequestP95     = 0.1             // C6：/status 请求 p95 门槛，秒
+	scaleSampleTimeout  = 2 * time.Second // 单次采样超过它算不成功
+	scaleSampleHung     = time.Second     // 挂到窗口结束、且到窗口结束已等了这么久的采样算不成功
+	scaleReadyTimeout   = time.Second     // C4：窗口结束时探测 /readyz 的时限
+	scalePollEvery      = 200 * time.Millisecond
+	scalePollTimeout    = time.Second
+	scalePrepareTimeout = 10 * time.Second
 )
 
 type scaleOptions struct {
@@ -146,17 +147,75 @@ func (s *scaleSamples) fail(err error, begun, start time.Time) {
 	}
 }
 
-func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int {
+func (o scaleOptions) budget() time.Duration {
+	return scalePrepareTimeout + o.window + o.catch + o.grace
+}
+
+// scaleDeadlineCut 只识别由宽限自身截止切断的在途请求。父取消或更早的单次时限均不能豁免。
+func scaleDeadlineCut(parent, grace context.Context, requestDeadline time.Time, err error) bool {
+	deadline, ok := grace.Deadline()
+	return ok && requestDeadline.Equal(deadline) && errors.Is(err, context.DeadlineExceeded) &&
+		errors.Is(grace.Err(), context.DeadlineExceeded) && parent.Err() == nil
+}
+
+func scaleGap(delta int64) string {
+	if delta < 0 {
+		return fmt.Sprintf("%d 超出=%d", delta, -delta)
+	}
+	return strconv.FormatInt(delta, 10)
+}
+
+// isScaleNetworkError 判断是不是连接层面的错误：对端关闭、连接被重置、拨号失败等。
+func isScaleNetworkError(err error) bool {
+	var n net.Error
+	return errors.As(err, &n)
+}
+
+// scaleFrameError 是读者能自己判明的帧错误：kind 是 R-14 诊断用的那句话，expected 与 actual 给人和用例核对。
+type scaleFrameError struct {
+	kind             error
+	expected, actual string
+}
+
+func (e *scaleFrameError) Error() string {
+	return fmt.Sprintf("%v：期望=%s 实际=%s", e.kind, e.expected, e.actual)
+}
+
+func (e *scaleFrameError) Unwrap() error { return e.kind }
+
+func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) (result int) {
 	opt = opt.withDefaults()
-	ctx, cancel := context.WithTimeout(context.Background(), opt.window+opt.catch+15*time.Second)
+	begun := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), opt.budget())
 	defer cancel()
-	if verifyReady(base, stderr) != 0 {
+	prepareCtx, prepareCancel := context.WithDeadline(ctx, begun.Add(scalePrepareTimeout))
+	defer prepareCancel()
+	confirmed := 0
+	prepareStage := "就绪检查"
+	prepareTimedOut := func() bool {
+		if prepareCtx.Err() == nil {
+			return false
+		}
+		fmt.Fprintf(stderr, "scale 窗口前超时 阶段=%s 耗时=%.3fs 已确认=%d/%d\n", prepareStage, time.Since(begun).Seconds(), confirmed, opt.clients)
+		return true
+	}
+	// 就绪检查自己的失败（2 秒内没有等到 200）保留它原来那句话；只有窗口前的截止先到，才报统一的超时行。
+	prepareReadyCtx, prepareReadyCancel := context.WithTimeout(prepareCtx, readyTimeout)
+	prepareReadyErr := readyProbe(prepareReadyCtx, base)
+	prepareReadyCancel()
+	if prepareReadyErr != nil {
+		if !prepareTimedOut() {
+			fmt.Fprintln(stderr, prepareReadyErr)
+		}
 		return 1
 	}
+	prepareStage = "读取游标"
 	fmt.Fprintf(stderr, "scale 硬件 %s\n", containerHardware())
-	status, err := getJSON(ctx, base+"/v1/markets/"+market+"/status")
+	status, err := getJSON(prepareCtx, base+"/v1/markets/"+market+"/status")
 	if err != nil {
-		fmt.Fprintln(stderr, "status 读取失败。")
+		if !prepareTimedOut() {
+			fmt.Fprintf(stderr, "status 读取失败：%v。\n", err)
+		}
 		return 1
 	}
 	after := asString(status["last_event_seq"])
@@ -201,12 +260,12 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 			}
 			var subscribed map[string]any
 			if json.Unmarshal(payload, &subscribed) != nil || asString(subscribed["type"]) != "subscribed" || asString(subscribed["market_id"]) != market {
-				fail(fmt.Errorf("subscribed 确认帧无效"))
+				fail(&scaleFrameError{errScaleSubscribed, "subscribed且market_id=" + market, string(payload)})
 				return
 			}
 			high, err := strconv.ParseInt(asString(subscribed["replay_until_seq"]), 10, 64)
 			if err != nil || high < cursor {
-				fail(fmt.Errorf("subscribed 回放水位无效"))
+				fail(&scaleFrameError{errScaleReplay, fmt.Sprintf("replay_until_seq>=%d", cursor), asString(subscribed["replay_until_seq"])})
 				return
 			}
 			ready <- index
@@ -232,21 +291,21 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 				last := item.last
 				item.mu.Unlock()
 				if err != nil {
-					fail(err)
+					fail(&scaleFrameError{errScaleSequence, strconv.FormatInt(last+1, 10), asString(body["event_seq"])})
 					return
 				}
 				if seq != last+1 {
 					if first {
-						fail(errScaleFirst)
+						fail(&scaleFrameError{errScaleFirst, strconv.FormatInt(last+1, 10), strconv.FormatInt(seq, 10)})
 					} else {
-						fail(fmt.Errorf("序号不连续"))
+						fail(&scaleFrameError{errScaleSequence, strconv.FormatInt(last+1, 10), strconv.FormatInt(seq, 10)})
 					}
 					return
 				}
 				first = false
 				stamp := asString(body["generated_at"])
 				if !millisStamp(stamp) {
-					fail(errScaleMillis)
+					fail(&scaleFrameError{errScaleMillis, "RFC3339毫秒时间戳", stamp})
 					return
 				}
 				when, err := time.Parse(time.RFC3339Nano, stamp)
@@ -312,41 +371,63 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 			if complete {
 				done, doneAt = "是", relEnd(completedAt)
 			}
-			fmt.Fprintf(stderr, "scale 客户端 %d 诊断 实收=%d 目标=%s 完成=%s 完成时刻=%s 出错时刻=%s\n", i+1, last, goal, done, doneAt, relEnd(errAt))
+			fmt.Fprintf(stderr, "scale 客户端 %d 诊断 实收序号=%d 目标序号=%s 完成=%s 完成时刻=%s 出错时刻=%s\n", i+1, last, goal, done, doneAt, relEnd(errAt))
+			var frameErr *scaleFrameError
 			switch {
-			case errors.Is(err, errScaleFirst):
-				fmt.Fprintln(stderr, "压测首条序号不连续。")
-			case errors.Is(err, errScaleMillis):
-				fmt.Fprintln(stderr, "generated_at 缺少毫秒。")
-			case strings.Contains(err.Error(), "序号不连续"):
-				fmt.Fprintf(stderr, "订阅 %d 序号不连续。\n", i+1)
+			case errors.As(err, &frameErr):
+				fmt.Fprintf(stderr, "订阅 %d %v。期望=%s 实际=%s\n", i+1, frameErr.kind, frameErr.expected, frameErr.actual)
 			default:
 				fmt.Fprintf(stderr, "订阅 %d 失败：%v。\n", i+1, err)
+				if ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || websocket.CloseStatus(err) != -1 || isScaleNetworkError(err)) {
+					fmt.Fprintln(stderr, "scale 连接提示 对端关闭/连接中断，未作为自身取消豁免。")
+				}
 			}
 			return true
 		}
 		return false
 	}
-	for count := 0; count < opt.clients; {
+	defer func() {
+		if result == 0 || start.IsZero() {
+			return
+		}
+		fmt.Fprintf(stderr, "scale 失败进度 T0=%s Tend=%s\n", start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+		for i, item := range clients {
+			item.mu.Lock()
+			last, n := item.last, item.windowEvents
+			item.mu.Unlock()
+			fmt.Fprintf(stderr, "scale 失败进度 客户端=%d 实收序号=%d 窗口事件数=%d\n", i+1, last, n)
+		}
+	}()
+	prepareStage = "订阅确认"
+	for confirmed < opt.clients {
+		if prepareTimedOut() {
+			return 1
+		}
 		select {
 		case <-ready:
-			count++
+			confirmed++
 		case <-changed:
+			if prepareTimedOut() {
+				return 1
+			}
 			if clientFailure() {
 				return 1
 			}
-		case <-ctx.Done():
-			fmt.Fprintln(stderr, "订阅准备超时。")
+		case <-prepareCtx.Done():
+			prepareTimedOut()
 			return 1
 		}
 	}
 	if clientFailure() {
 		return 1
 	}
+	prepareStage = "起点抓取"
 	startScrape := time.Now()
-	startBody, err := getText(ctx, base+"/metrics")
+	startBody, err := getText(prepareCtx, base+"/metrics")
 	if err != nil {
-		fmt.Fprintln(stderr, "metrics 读取失败。")
+		if !prepareTimedOut() {
+			fmt.Fprintf(stderr, "metrics 读取失败：%v。\n", err)
+		}
 		return 1
 	}
 	startHist, ok := parseHist(startBody)
@@ -354,6 +435,11 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 		fmt.Fprintln(stderr, "写入直方图缺失。")
 		return 1
 	}
+	if prepareTimedOut() {
+		return 1
+	}
+	fmt.Fprintf(stderr, "scale 窗口前完成 耗时=%.3fs 已确认=%d/%d 总预算=%.3fs\n", time.Since(begun).Seconds(), confirmed, opt.clients, opt.budget().Seconds())
+	prepareCancel()
 	start = time.Now()
 	end = start.Add(opt.window)
 	// 窗口一开始就打印 T0 与 Tend：真实负例的注入人要靠它计时。
@@ -448,7 +534,10 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	endBody, err := getText(catchCtx, base+"/metrics")
 	endScrapeDone := time.Now()
 	if err != nil {
-		fmt.Fprintln(stderr, "metrics 读取失败。")
+		fmt.Fprintf(stderr, "metrics 读取失败：%v。\n", err)
+		if errors.Is(err, context.DeadlineExceeded) && catchCtx.Err() != nil {
+			fmt.Fprintf(stderr, "scale 结束抓取耗尽追平时限 时限=%.3fs\n", opt.catch.Seconds())
+		}
 		return 1
 	}
 	committed, dispatched, valid := gaugePair(endBody)
@@ -492,6 +581,18 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	}
 	nextPoll := time.NewTimer(0)
 	defer nextPoll.Stop()
+	pollErrors := 0
+	var pollErrorDetails []string
+	printPollErrors := sync.OnceFunc(func() {
+		if pollErrors == 0 {
+			return
+		}
+		fmt.Fprintf(stderr, "scale 追平轮询错误 次数=%d\n", pollErrors)
+		for _, detail := range pollErrorDetails {
+			fmt.Fprintln(stderr, detail)
+		}
+	})
+	defer printPollErrors()
 	caught := false
 	for {
 		if clientFailure() {
@@ -535,6 +636,11 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 					if serverCaught {
 						serverCompletedAt = time.Now()
 					}
+				} else {
+					pollErrors++
+					if len(pollErrorDetails) < 5 {
+						pollErrorDetails = append(pollErrorDetails, fmt.Sprintf("scale 追平轮询错误 t=%.3fs 原因=%v", time.Since(end).Seconds(), err))
+					}
 				}
 			}
 			nextPoll.Reset(scalePollEvery)
@@ -564,7 +670,7 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 			elapsed = fmt.Sprintf("%.6fs", completedAt.Sub(end).Seconds())
 		}
 		clientP95 := percentile(clientLags, .95)
-		fmt.Fprintf(stderr, "scale 客户端 %d 实收=%d 目标=%d 水位差=%d 追平耗时=%s 收到p95=%.3fs 事件=%d\n", i+1, last, target, target-last, elapsed, clientP95, count)
+		fmt.Fprintf(stderr, "scale 客户端 %d 实收序号=%d 目标序号=%d 目标减实收=%s 追平耗时=%s 收到p95=%.3fs 窗口事件数=%d\n", i+1, last, target, scaleGap(target-last), elapsed, clientP95, count)
 		if count == 0 {
 			fmt.Fprintln(stderr, "压测期间没有事件。")
 			return 1
@@ -581,12 +687,11 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	}
 	sizes := parseTableBytes(endBody)
 	for _, name := range scaleTables {
-		value, found := sizes[name]
+		_, found := sizes[name]
 		if !found {
 			fmt.Fprintln(stderr, "表体积指标缺失。")
 			return 1
 		}
-		fmt.Fprintf(stderr, "scale 表 %s 字节=%d\n", name, value)
 	}
 	reqP95, reqN := percentile(samples.ok, .95), len(samples.ok)
 	for i, detail := range samples.errors {
@@ -596,13 +701,13 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	if !serverCompletedAt.IsZero() {
 		serverElapsed = fmt.Sprintf("%.6fs", serverCompletedAt.Sub(end).Seconds())
 	}
-	fmt.Fprintf(stderr, "scale 服务端 目标=%d 最终已发送=%d 水位差=%d 追平耗时=%s\n", target, finalDispatched, target-finalDispatched, serverElapsed)
-	fmt.Fprintf(stderr, "scale 订阅=%d 秒=%.0f 事件=%d 请求样本=%d 请求错误=%d 请求p95=%.3fs 写入p95上限=%.3fs 合并收到p95=%.3fs 已提交=%d 已发送=%d\n", opt.clients, opt.window.Seconds(), total/opt.clients, reqN, samples.failed, reqP95, writeP95, percentile(lags, .95), committed, dispatched)
+	fmt.Fprintf(stderr, "scale 服务端 目标序号=%d 追平后已发送序号=%d 目标减已发送=%s 追平耗时=%s\n", target, finalDispatched, scaleGap(target-finalDispatched), serverElapsed)
+	fmt.Fprintf(stderr, "scale 订阅路数=%d 窗口秒数=%.3f 每路平均事件数=%d 成功采样数=%d 请求错误=%d 请求p95=%.3fs 写入p95上限=%.3fs 合并收到p95（仅记录）=%.3fs 窗口末已提交序号=%d 窗口末已发送序号=%d\n", opt.clients, opt.window.Seconds(), total/opt.clients, reqN, samples.failed, reqP95, writeP95, percentile(lags, .95), committed, dispatched)
 
 	// 宽限从追平结束起算，不从基线读回起算。基线是宽限里的第一次读数，之后每 200 毫秒读一次，读到截止为止，
 	// 不提前结束：C1 的计量区间要到宽限结束，跨过窗口末的停摆才不会只按窗口里那一段算。
 	// 宽限里的每次读数都受宽限截止约束。C5 看基线到末次读数之间提交计数前进了多少；
-	// C2 的终值取宽限内最后一次带着计数器的成功读数。
+	// C2 的终值取宽限内最后一次 HTTP 成功读回的正文；缺计数行也替换有效标记。
 	var advance, baseCount, lastCount int64
 	graceFailed, regressed := false, false
 	reads := 0
@@ -616,16 +721,17 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 		graceCtx, graceCancel := context.WithDeadline(ctx, caughtAt.Add(opt.grace))
 		defer graceCancel()
 		// scrape 读一次 /metrics：提交计数给 C1 与 C5，两行计数给 C2，各自判断有没有读到。
-		scrape := func() (count int64, countOK bool, pair counterPair, countersOK bool, err error) {
+		scrape := func() (count int64, countOK bool, pair counterPair, countersOK bool, cut bool, err error) {
 			pctx, pcancel := context.WithTimeout(graceCtx, scalePollTimeout)
 			defer pcancel()
 			body, err := getText(pctx, base+"/metrics")
 			if err != nil {
-				return 0, false, counterPair{}, false, err
+				deadline, _ := pctx.Deadline()
+				return 0, false, counterPair{}, false, scaleDeadlineCut(ctx, graceCtx, deadline, err), err
 			}
 			count, countOK = metricCounter(body, "market_tick_commit_seconds_count")
 			pair, countersOK = counters(body)
-			return count, countOK, pair, countersOK, nil
+			return count, countOK, pair, countersOK, false, nil
 		}
 		poll := time.NewTimer(0)
 		defer poll.Stop()
@@ -636,12 +742,21 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 				break reading
 			case <-poll.C:
 			}
-			count, countOK, pair, countersOK, err := scrape()
+			count, countOK, pair, countersOK, cut, err := scrape()
+			if cut && reads >= 2 {
+				fmt.Fprintln(stderr, "scale 宽限截止切断末次读数，仅记录。")
+				break reading
+			}
+			if err == nil {
+				finalCounters, finalCountersOK = pair, countersOK
+			}
 			if err != nil || !countOK {
 				graceFailed = true
 				if reads == 0 {
 					// 区间的末尾一次都没读到：结束抓取那次数值不能充当终值。
-					finalCountersOK = false
+					if err != nil {
+						finalCountersOK = false
+					}
 					fmt.Fprintf(stderr, "scale 宽限 基线读取失败：%v\n", err)
 				} else {
 					fmt.Fprintf(stderr, "scale 宽限 轮询读取失败：%v\n", err)
@@ -657,15 +772,14 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 				lastCount = count
 				commitsSeen = count - startCount
 				intervalEnd = time.Now()
-				if countersOK {
-					finalCounters, finalCountersOK = pair, true
-				}
 				reads++
 			}
 			poll.Reset(scalePollEvery)
 		}
 		if reads >= 2 {
 			advance = lastCount - baseCount
+		} else {
+			graceFailed = true
 		}
 	}
 
@@ -775,6 +889,7 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	}
 	judge("每路收到p95", "每路收到延迟", fmt.Sprintf("最差第%d路%.3fs", worstP95Client, worstP95), "<1.000s", worstP95 < 1)
 
+	printPollErrors()
 	for _, row := range rows {
 		state := "通过"
 		if !row.pass {
@@ -789,12 +904,20 @@ func verifyScaleRun(base, market string, stderr io.Writer, opt scaleOptions) int
 	if readyAtEnd != "200" && kickDelta >= 0 && dbDelta != 0 {
 		fmt.Fprintln(stderr, "归因提示：就绪探测自己 Ping 失败也会让数据库错误加一，C4 与 C2 同时不通过时先看 C4。")
 	}
+	for _, name := range scaleTables {
+		fmt.Fprintf(stderr, "scale 表 %s 字节=%d\n", name, sizes[name])
+	}
 	if !caught {
-		fmt.Fprintln(stderr, "结束后 5 秒内没有追平。")
+		fmt.Fprintf(stderr, "结束后 %g 秒内没有追平。\n", opt.catch.Seconds())
 		return 1
 	}
 	if len(v) > 0 {
 		return 1
 	}
+	fmt.Fprint(stderr, "scale 通过")
+	for _, row := range rows {
+		fmt.Fprintf(stderr, " %s=%s", row.name, row.measured)
+	}
+	fmt.Fprintln(stderr)
 	return 0
 }
