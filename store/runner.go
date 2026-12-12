@@ -40,13 +40,16 @@ const StepTimeout = 10 * time.Second
 var ErrMarketLocked = errors.New("同市场已经启动")
 
 type Runner struct {
-	MarketID      string
-	Interval      time.Duration
-	RetentionDays int
-	Hooks         Hooks
-	Notify        chan struct{}
-	Open          func(context.Context) (*pgx.Conn, error)
-	Dial          func(context.Context) (*pgx.Conn, error)
+	// RetentionTrace仅供独立实验；默认nil保持原路径。
+	RetentionTrace  *RetentionTrace
+	maintainTrigger int64
+	MarketID        string
+	Interval        time.Duration
+	RetentionDays   int
+	Hooks           Hooks
+	Notify          chan struct{}
+	Open            func(context.Context) (*pgx.Conn, error)
+	Dial            func(context.Context) (*pgx.Conn, error)
 	// 时限字段为零时取对应的 Default… 值；测试用短时限验证各路径确有时限。
 	UnlockTimeout     time.Duration
 	LockTimeout       time.Duration
@@ -185,7 +188,7 @@ func (r *Runner) Run(ctx context.Context, conn *pgx.Conn) error {
 			r.OnCommit(result, r.Now().Sub(started))
 		}
 		if engineMaintain(result.Tick) && r.Open != nil {
-			r.startMaintain(ctx)
+			r.startMaintain(ctx, result.Tick)
 		}
 		wait := r.Interval - r.Now().Sub(started)
 		if wait > 0 {
@@ -369,13 +372,16 @@ func engineMaintain(tick int64) bool {
 	return tick > 0 && tick%60 == 0
 }
 
-func (r *Runner) startMaintain(ctx context.Context) {
+func (r *Runner) startMaintain(ctx context.Context, trigger ...int64) {
 	r.mu.Lock()
 	if r.maintaining {
 		r.mu.Unlock()
 		return
 	}
 	r.maintaining = true
+	if r.RetentionTrace != nil && len(trigger) > 0 {
+		r.maintainTrigger = trigger[0]
+	}
 	r.maintainDone = make(chan struct{})
 	r.mu.Unlock()
 	go r.maintain(ctx)
@@ -391,24 +397,34 @@ func (r *Runner) maintain(ctx context.Context) {
 			close(done)
 		}
 	}()
+	var round *retentionRound
+	var outcome error
+	phase := "open"
+	if r.RetentionTrace != nil {
+		round = r.RetentionTrace.newRound(r.MarketID, r.maintainTrigger)
+		defer func() { round.end(phase, outcome) }()
+	}
 	openCtx, openCancel := context.WithTimeout(ctx, r.openTimeout())
 	conn, err := r.Open(openCtx)
 	openCancel()
 	if err != nil {
+		outcome = err
 		r.noteMaintain(ctx, "open", err)
 		return
 	}
 	if conn != nil {
 		defer conn.Close(context.Background())
 	}
+	phase = "maintain"
 	if fn := r.maintainFunc; fn != nil {
 		// 测试替身：整次调用受一批清理的时限约束。
 		callCtx, cancel := context.WithTimeout(ctx, r.maintainTimeout())
 		defer cancel()
 		err = fn(callCtx, conn)
 	} else {
-		err = Maintain(ctx, conn, r.MarketID, r.RetentionDays, r.maintainTimeout())
+		err = maintain(ctx, conn, r.MarketID, r.RetentionDays, r.maintainTimeout(), round)
 	}
+	outcome = err
 	if err != nil {
 		dropNow(conn)
 		r.noteMaintain(ctx, "maintain", err)

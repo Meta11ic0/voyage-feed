@@ -1,0 +1,19 @@
+# 与compose.r10.yaml叠加；只用于R-10.2，所有变量由采集器校验并提供。
+services:
+  market:
+    image: ${VF_R10_CAPACITY_IMAGE:?需要固定本地镜像ID}
+    pull_policy: never
+    environment:
+      DATABASE_URL: postgres://voyage:${POSTGRES_PASSWORD:-voyage-dev}@db:5432/${VF_R10_CAPACITY_DB:?需要新实验库}?sslmode=disable
+      MARKET_ID: ${VF_R10_CAPACITY_MARKET:?需要唯一实验市场}
+      DATASET_PATH: /app/data/capacity.json
+      TRADE_PROBABILITY_BPS: ${VF_R10_CAPACITY_PROBABILITY:?需要成交概率}
+      TICK_INTERVAL_MS: ${VF_R10_CAPACITY_INTERVAL_MS:-10}
+      EVENT_RETENTION_DAYS: "7"
+    volumes:
+      - type: bind
+        source: ${VF_R10_CAPACITY_DATASET:?需要固定数据源}
+        target: /app/data/capacity.json
+        read_only: true
+    healthcheck:
+      test: ["CMD", "/app/market-simulator", "verify", "--base-url", "http://127.0.0.1:8787", "--market", "${VF_R10_CAPACITY_MARKET:?需要唯一实验市场}", "--profile", "ready"]

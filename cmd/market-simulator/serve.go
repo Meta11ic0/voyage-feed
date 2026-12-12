@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,22 +27,23 @@ import (
 )
 
 type serveConfig struct {
-	DatabaseURL      string
-	HTTPAddr         string
-	MarketID         string
-	DatasetPath      string
-	Dataset          []byte
-	Seed             uint64
-	Start            *time.Time
-	Interval         time.Duration
-	Probability      int
-	MaxMove          int
-	Budget           int64
-	Retention        int
-	MaxClients       int
-	SendBuffer       int
-	MigrationTimeout time.Duration
-	PublishTimeout   time.Duration
+	DatabaseURL        string
+	HTTPAddr           string
+	MarketID           string
+	DatasetPath        string
+	Dataset            []byte
+	Seed               uint64
+	Start              *time.Time
+	Interval           time.Duration
+	Probability        int
+	MaxMove            int
+	Budget             int64
+	Retention          int
+	MaxClients         int
+	SendBuffer         int
+	MigrationTimeout   time.Duration
+	PublishTimeout     time.Duration
+	RetentionTracePath string
 }
 
 var marketIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,48}$`)
@@ -150,6 +152,10 @@ func configFromEnv() (serveConfig, error) {
 	if cfg.MaxClients, err = parseIntEnv("MAX_STREAM_CLIENTS", "64", 1, 512); err != nil {
 		return cfg, err
 	}
+	cfg.RetentionTracePath = os.Getenv("VF_R10_RETENTION_TRACE_PATH")
+	if cfg.RetentionTracePath != "" && !filepath.IsAbs(cfg.RetentionTracePath) {
+		return cfg, fmt.Errorf("环境变量 VF_R10_RETENTION_TRACE_PATH 必须是绝对路径。")
+	}
 	if raw := os.Getenv("MARKET_START_TIME"); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
@@ -217,6 +223,15 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 	if cfg.SendBuffer > 0 {
 		listener = bufListener{Listener: listener, size: cfg.SendBuffer}
 	}
+	var retentionTrace *store.RetentionTrace
+	if cfg.RetentionTracePath != "" {
+		retentionTrace, err = store.NewRetentionTrace(cfg.RetentionTracePath)
+		if err != nil {
+			_ = listener.Close()
+			closePoolWithin(pool, poolCloseTimeout)
+			return nil, err
+		}
+	}
 	srv := newHTTPServer(api)
 	type generation struct {
 		cancel context.CancelFunc
@@ -245,7 +260,7 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		handle := &generation{cancel: cancel, done: make(chan struct{})}
 		runner := &store.Runner{
 			MarketID: cfg.MarketID, Interval: cfg.Interval, RetentionDays: cfg.Retention, Notify: hub.Notify,
-			Log: slog.Default(),
+			Log: slog.Default(), RetentionTrace: retentionTrace,
 			Dial: func(dialCtx context.Context) (*pgx.Conn, error) {
 				return pgx.Connect(dialCtx, cfg.DatabaseURL)
 			},
@@ -288,6 +303,11 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		return nil
 	}
 	if err := startGen(); err != nil {
+		if retentionTrace != nil {
+			drain, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+			_ = retentionTrace.Seal(drain, false)
+			cancel()
+		}
 		_ = listener.Close()
 		closePoolWithin(pool, poolCloseTimeout)
 		return nil, err
@@ -301,6 +321,7 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 		genMu.Lock()
 		handle := current
 		genMu.Unlock()
+		producersStopped := true
 		if handle != nil {
 			handle.cancel()
 			timer := time.NewTimer(genStopWait)
@@ -308,10 +329,28 @@ func runServe(ctx context.Context, cfg serveConfig) (*service, error) {
 			case <-handle.done:
 				timer.Stop()
 			case <-timer.C:
+				producersStopped = false
 			}
 		}
 		shut, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
-		_ = srv.Shutdown(shut)
+		if retentionTrace == nil {
+			_ = srv.Shutdown(shut)
+		} else {
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				if err := retentionTrace.Seal(shut, producersStopped); err != nil {
+					slog.Default().Warn("清理诊断无效，须核对外部落盘状态", "run_id", retentionTrace.RunID())
+				} else {
+					slog.Default().Info("清理诊断写入完成", "run_id", retentionTrace.RunID())
+				}
+			}()
+			_ = srv.Shutdown(shut)
+			select {
+			case <-drainDone:
+			case <-shut.Done():
+			}
+		}
 		cancel()
 		closePoolWithin(pool, poolCloseTimeout)
 		close(done)

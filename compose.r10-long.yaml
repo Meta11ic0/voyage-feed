@@ -1,0 +1,7 @@
+# 与r10及capacity覆盖叠加；镜像不变，以独立timeout限制加速行情。
+services:
+  market:
+    entrypoint: ["/usr/bin/timeout", "--signal=TERM", "--kill-after=20s", "${VF_R10_LONG_WALL_SECONDS:-14400}s", "/app/market-simulator"]
+    restart: "no"
+    environment:
+      EVENT_RETENTION_DAYS: ${VF_R10_LONG_RETENTION_DAYS:-7}

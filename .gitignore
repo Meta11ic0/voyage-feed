@@ -21,3 +21,6 @@ coverage.*
 /events.csv
 /websocat
 
+
+# R-10 Python量具的本机导入缓存
+/scripts/__pycache__/
